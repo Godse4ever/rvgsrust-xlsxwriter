@@ -377,7 +377,10 @@ fn patch_row_heights(
             })?;
             let name = entry.name().to_string();
             if let Some(new_xml) = patched_parts.get(&name) {
-                let options = entry.options();
+                let mut options = entry.options();
+                if new_xml.len() as u64 > u64::from(u32::MAX) {
+                    options = options.large_file(true);
+                }
                 writer.start_file(name, options).map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
                         "row-height patch: failed to start writing patched entry: {e}"
@@ -1075,6 +1078,12 @@ fn arrow_cell_value<'a>(col: &ArrowColumn<'a>, row: usize) -> CellValue<'a> {
         // could have been stored.
         ArrowColumn::TimestampNanosecond(a) => datetime_cell!(a, row, 86_400_000_000_000.0),
     }
+}
+
+// RustFormat has no num_format getter, so compare against a copy with each
+// kind of number format cleared.
+fn has_num_format(f: &RustFormat) -> bool {
+    f.clone().set_num_format("") != *f || f.clone().set_num_format_index(0) != *f
 }
 
 #[pyclass]
@@ -2420,8 +2429,13 @@ impl Worksheet {
                 (1, None) => Some(RustFormat::new().set_num_format("yyyy-mm-dd")),
                 (2, None) => Some(RustFormat::new().set_num_format("yyyy-mm-dd hh:mm:ss")),
                 (0, Some(f)) => Some(f),
-                (1, Some(f)) => Some(f.set_num_format("yyyy-mm-dd")),
-                (2, Some(f)) => Some(f.set_num_format("yyyy-mm-dd hh:mm:ss")),
+                // The caller's own number format wins; the default is only
+                // filled in when their Format doesn't set one (issue #60).
+                (1, Some(f)) if !has_num_format(&f) => Some(f.set_num_format("yyyy-mm-dd")),
+                (2, Some(f)) if !has_num_format(&f) => {
+                    Some(f.set_num_format("yyyy-mm-dd hh:mm:ss"))
+                }
+                (1 | 2, Some(f)) => Some(f),
                 _ => unreachable!("col_kind only ever holds 0, 1, or 2"),
             })
             .collect();
@@ -4064,8 +4078,12 @@ struct Workbook {
 impl Workbook {
     #[new]
     fn new() -> Self {
+        // ZIP64 on by default: without it any part over 4 GB (roughly 150M
+        // cells on one sheet) fails at save time (issue #59).
+        let mut inner = RustWorkbook::new();
+        inner.use_zip_large_file(true);
         Workbook {
-            inner: RefCell::new(RustWorkbook::new()),
+            inner: RefCell::new(inner),
             exact_row_heights: RefCell::new(HashMap::new()),
         }
     }

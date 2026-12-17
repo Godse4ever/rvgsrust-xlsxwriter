@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6]
+
+### Fixed
+- `write_dataframe()` / `write_polars_dataframe()` / `write_pandas_dataframe()`: a number format set in `column_formats` is no longer overwritten by the default on date and datetime columns (#60).
+- Very large sheets no longer fail at save with "Large file option has not been set": ZIP64 is now enabled by default. `use_zip_large_file(False)` turns it off (#59).
+
 ## [0.3.5] - 2026-09-16
 
 Patch release, no breaking changes. Fixes a real, high-severity
