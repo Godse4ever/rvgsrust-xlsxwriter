@@ -1075,6 +1075,11 @@ deliberate design win.
 
 - **Icon sets ignore `set_stop_if_true()`.** `ConditionalFormatIconSet.set_stop_if_true(True)` is accepted but nothing is written, because `rust_xlsxwriter` 0.105 and 0.106 dropped it for icon sets (0.99 wrote it). Other conditional format types are unaffected. This is an upstream bug, tracked in [MISSING.md](MISSING.md); it will be fixed when upstream fixes it.
 - **Pivot tables are built by Excel on open.** The computed pivot data isn't stored in the file, so previewers and libraries that don't refresh pivots show an empty one.
+- **Integers beyond 2**53 lose digits** (Excel stores numbers as 64-bit floats). A warning is raised; convert long IDs to strings if you need every digit.
+- **NaN / Infinity** written via `write()` or from Polars/Arrow float columns appear as the text `NAN` / `INF`, because Excel has no NaN. pandas NaN is written as a blank cell. Replace NaN with `None` first if you want blanks everywhere.
+- **Fast DataFrame path supports** ints, floats, strings, bool, date and timestamp columns. Categorical, Decimal, Time, Duration, Binary and Null columns raise `TypeError` from `Worksheet.write_dataframe()` and use the (slower) per-cell fallback in `write_pandas_dataframe()` / `write_polars_dataframe()`.
+- **pandas index:** a non-range index may be written as an extra column (`__index_level_0__` for an unnamed one) by `write_dataframe()`; use `df.reset_index(drop=True)` first to avoid it.
+- **Unrecognised Python objects** (bytes, lists, dicts, sets, complex) are written as their `str()` text. Timezone-aware timestamps are written as UTC wall-clock time (with a warning).
 - **Chart gridline formatting** (color, weight, dash) can't be set: upstream has no API for it. The on/off toggles are available.
 
 ## API Parity

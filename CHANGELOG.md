@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2]
+
+Fixes from an audit for silent data corruption.
+
+### Fixed
+- `datetime.time` and `datetime.timedelta` (and pandas `Timedelta`) were written as **text** (`"13:30:15"`, `"1 days 06:00:00"`). They are now real Excel numbers shown as `hh:mm:ss` / `[h]:mm:ss`, so they can be summed and sorted. A supplied `Format` keeps its own number format.
+- `pd.NA`, `pd.NaT` and numpy `NaT` were written as the text `"<NA>"` / `"NaT"` or crashed (`NaT` raised a confusing `TypeError`, partway through a write). They are now blank cells. numpy `datetime64` / `timedelta64` scalars are written as real dates / durations instead of their repr text.
+- `write_pandas_dataframe()` / `write_polars_dataframe()` fallback (used when a column type isn't supported by the fast path): NaN and `pd.NA` became the text `"NAN"` / `"<NA>"` in numeric columns; they are now blank, matching the fast path. The fallback also no longer goes through `DataFrame.iterrows()`, which coerced every value in a row to a common dtype.
+- `_core.pyi`: 63 methods that exist at runtime (e.g. `Format.set_border_left`, many `Chart.set_*_axis_*`) were missing from the type stubs, so type checkers rejected valid calls. They are now declared (loosely typed: `*args, **kwargs`), and a test fails if a runtime method ever lacks a stub entry again.
+
+### Added
+- A `UserWarning` when an integer beyond 2**53 is written (`write()` or an Int64/UInt64 DataFrame column). Excel stores numbers as 64-bit floats, so such values (e.g. 64-bit respondent IDs) silently lose their low digits. Convert them to strings first if every digit matters.
+
 ## [0.4.1]
 
 ### Changed
