@@ -1,6 +1,8 @@
 from typing import Optional
 from ._core import (
     Chart as Chart,
+    PivotTable as PivotTable,
+    PivotTableValueField as PivotTableValueField,
     ChartDataLabel as ChartDataLabel,
     ChartFont as ChartFont,
     ChartFormat as ChartFormat,
