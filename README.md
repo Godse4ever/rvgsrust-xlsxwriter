@@ -705,16 +705,6 @@ already collapsed. Groups can nest up to Excel's 7-level limit --
 group the outer range first, then the inner range, the normal way
 multi-level outlines are built.
 
-**Known limitation:** when a worksheet is created with
-`constant_memory=True`, `group_rows()`/`group_rows_collapsed()` don't
-apply per-row grouping to the output -- verified against actual
-output, not assumed. The call succeeds and the sheet records the
-correct maximum outline level, but Excel won't show the per-row
-collapse/expand behavior. This appears to be a `constant_memory`
-streaming limitation upstream, not something fixable from this
-binding without writing worksheet XML directly. `group_columns()` is
-unaffected, since columns aren't part of the row-streaming mechanism.
-
 ## Sparklines
 
 ```python

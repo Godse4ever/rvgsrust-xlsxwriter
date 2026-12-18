@@ -375,7 +375,15 @@ fn patch_row_heights(
                     "row-height patch: failed to read zip entry {i}: {e}"
                 ))
             })?;
-            let name = entry.name().to_string();
+            // zip 9 returns Result here (entry names can be invalid UTF-8).
+            let name = entry
+                .name()
+                .map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
+                        "row-height patch: zip entry {i} has an unreadable name: {e}"
+                    ))
+                })?
+                .to_string();
             if let Some(new_xml) = patched_parts.get(&name) {
                 let mut options = entry.options();
                 if new_xml.len() as u64 > u64::from(u32::MAX) {
@@ -412,6 +420,11 @@ fn xlsx_err_to_pyerr(e: rust_xlsxwriter::XlsxError) -> PyErr {
     match e {
         rust_xlsxwriter::XlsxError::IoError(io_err) => {
             PyErr::new::<pyo3::exceptions::PyOSError, _>(io_err.to_string())
+        }
+        // Temp dir problems are environmental (permissions, disk), not bad
+        // input, so they are OSError like IoError; the message names the dir.
+        e @ rust_xlsxwriter::XlsxError::TempFileError(..) => {
+            PyErr::new::<pyo3::exceptions::PyOSError, _>(e.to_string())
         }
         other => PyErr::new::<pyo3::exceptions::PyValueError, _>(other.to_string()),
     }
@@ -2870,6 +2883,16 @@ impl Worksheet {
 
     // ---- zoom, selection, tabs, protection ----
 
+    /// Hide zero values in cells (Excel's "Show a zero in cells that have
+    /// zero value" turned off).
+    #[pyo3(signature = (enable=true))]
+    fn set_hidden_zeroes(&self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_hidden_zeroes(enable);
+            Ok(())
+        })
+    }
+
     fn set_zoom(&self, py: Python<'_>, zoom: u16) -> PyResult<()> {
         self.with_sheet(py, |sheet| {
             sheet.set_zoom(zoom);
@@ -4151,7 +4174,10 @@ impl Workbook {
             let idx = wb.worksheets().len();
 
             let sheet = if constant_memory {
+                // Fallible since rust_xlsxwriter 0.100: the temp file is now
+                // created here, so an unwritable temp dir is a clean error.
                 wb.add_worksheet_with_constant_memory()
+                    .map_err(xlsx_err_to_pyerr)?
             } else {
                 wb.add_worksheet()
             };
@@ -4379,6 +4405,55 @@ impl Workbook {
             .map_err(|_| reentrant_workbook_err())?
             .set_tempdir(path)
             .map_err(xlsx_err_to_pyerr)?;
+        Ok(())
+    }
+
+    /// Zip compression level, 1 (fastest) to 9 (smallest). Default is 6.
+    fn set_zip_compression_level(&self, level: u8) -> PyResult<()> {
+        if !(1..=9).contains(&level) {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "zip compression level {level} outside range: 1 <= level <= 9"
+            )));
+        }
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?
+            .set_zip_compression_level(level);
+        Ok(())
+    }
+
+    /// Formula calculation mode: "automatic" (default), "manual" or "partial".
+    fn set_calculation_mode(&self, mode: &str) -> PyResult<()> {
+        use rust_xlsxwriter::CalculationMode as M;
+        let m = match mode.to_ascii_lowercase().as_str() {
+            "automatic" => M::Automatic,
+            "manual" => M::Manual,
+            "partial" => M::Partial,
+            _ => {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "unknown calculation mode '{mode}': expected 'automatic', 'manual' or 'partial'"
+                )))
+            }
+        };
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?
+            .set_calculation_mode(m);
+        Ok(())
+    }
+
+    /// Ratio (0-100) of the window width given to the sheet tabs versus the
+    /// horizontal scroll bar.
+    fn set_tab_ratio(&self, ratio: u8) -> PyResult<()> {
+        if ratio > 100 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "tab ratio {ratio} outside range: 0 <= ratio <= 100"
+            )));
+        }
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?
+            .set_tab_ratio(ratio);
         Ok(())
     }
 

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7]
+
+### Changed
+- Updated `rust_xlsxwriter` 0.99 -> 0.106 and `zip` 8 -> 9 (all 8.x releases were yanked upstream). The deprecated `zlib` feature is dropped; the default native-Rust backend is now faster and removes the C zlib dependency.
+- `add_worksheet(constant_memory=True)` and `set_tempdir()` now raise `OSError` when the temp directory can't be used (upstream `TempFileError`), instead of failing later or as `ValueError`.
+
+### Added
+- Minimum supported Rust version is now 1.89 (required by `zip` 9.8+).
+- `Workbook.set_zip_compression_level(1-9)`, `Workbook.set_calculation_mode("automatic" | "manual" | "partial")`, `Workbook.set_tab_ratio(0-100)` and `Worksheet.set_hidden_zeroes(enable=True)`. Out-of-range or unknown values raise `ValueError`.
+
+### Fixed (via upstream)
+- `group_rows()` in `constant_memory=True` mode now writes per-row outline levels (#228); the documented limitation is removed.
+- `set_print_first_page_number()` now writes `firstPageNumber` correctly, `set_first_tab()` is no longer off by one, and a failed `save` no longer truncates an existing file.
+- Many XML escaping, chart, header/footer and conditional-format fixes; see the rust_xlsxwriter changelog for 0.100-0.106.
+
+### Known issue
+- `ConditionalFormatIconSet.set_stop_if_true()` has no effect with rust_xlsxwriter 0.105+ (upstream regression, see MISSING.md).
+
 ## [0.3.6]
 
 ### Fixed

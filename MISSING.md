@@ -48,33 +48,9 @@ returning a formattable object on `Chart`, only the on/off toggle
 already exposed (`set_x_axis_major_gridlines()` etc.). There is no
 `ChartFormat`-compatible path to style gridline color/weight/dash type.
 
-**`group_rows()` in `constant_memory=True` mode:** individual `<row>`
-elements never get an `outlineLevel` attribute -- only the sheet-wide
-`outlineLevelRow` maximum is written. `group_rows()` still succeeds and
-doesn't raise, but the per-row visual grouping in Excel won't appear.
-Appears to be an upstream `constant_memory` streaming limitation, not
-fixable from this binding without writing worksheet XML directly.
-`group_columns()` is unaffected (columns are a separate `<cols>`
-section, outside the row-streaming mechanism).
-
-**Suspected upstream bug:** `Worksheet::set_print_first_page_number`
-(`worksheet.rs:18697`) writes the page number into the
-`useFirstPageNumber` attribute and never emits a `firstPageNumber`
-attribute:
-
-```rust
-if self.first_page_number > 0 {
-    attributes.push(("useFirstPageNumber", self.first_page_number.to_string()));
-}
-```
-
-Per ECMA-376, `pageSetup@useFirstPageNumber` is a boolean and
-`pageSetup@firstPageNumber` is the uint carrying the value. Excel treats a
-nonzero boolean as true, so the feature is enabled but the first page
-number probably defaults to 1 rather than the requested value.
-
-Our binding passes the call straight through, so it inherits the
-behaviour. `tests/test_page_setup.py::test_print_first_page_number` pins
-what is currently written rather than what ought to be, and will fail if
-upstream changes it. Not worked around locally: doing so would mean
-writing worksheet XML ourselves. Worth reporting upstream.
+**Upstream bug (icon sets):** `ConditionalFormatIconSet::set_stop_if_true()`
+is accepted but `stopIfTrue` is not written in rust_xlsxwriter 0.105/0.106
+(0.99 wrote it). Our binding passes the call straight through.
+`tests/test_icon_sets.py::test_multi_range_and_stop_if_true` is a strict
+xfail and will start failing the moment upstream fixes it -- remove the
+marker then. Not worked around locally.
