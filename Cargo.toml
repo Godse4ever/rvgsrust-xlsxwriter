@@ -1,6 +1,6 @@
 [package]
 name = "rvgsrust-xlsxwriter"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -103,25 +103,16 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 #   drop-in replacement by the same author, same interface), and this
 #   project already has `zmij` enabled above. Nothing to reconsider.
 #
-# - `enhanced_autofit` feature: considered, not enabled. It improves
-#   Worksheet::autofit() accuracy for formatted numbers/dates (e.g.
-#   "$1,000,000.00" sizing correctly instead of using the unformatted
-#   width) via an additional `ssfmt` dependency. autofit() is exposed
-#   here, so this would be a real, user-visible quality improvement --
-#   but it's a pure enhancement, not a bug fix or something this
-#   project's users have reported an issue with, and it adds a new
-#   transitive dependency. Left as a candidate for its own follow-up
-#   rather than bundled into a version-bump PR.
+# - `enhanced_autofit` feature: enabled (0.4.1). autofit() now sizes columns
+#   from the *formatted* text via the `ssfmt` crate, so e.g. a
+#   "dddd, mmmm d, yyyy" date gets a column wide enough to show instead of
+#   "####". Adds one small dependency.
 #
-# - `rust_decimal` feature: considered, not enabled. It would let
-#   Worksheet::write() accept a rust_decimal::Decimal directly. This
-#   project's classify() function (src/lib.rs) has no handling for
-#   Python's decimal.Decimal today -- such a value currently falls
-#   through to classify()'s str() fallback, becoming a text cell, not a
-#   numeric one. Enabling the Cargo feature alone would do nothing
-#   without also adding Decimal detection and conversion on the Python
-#   value side, which is new work beyond a version bump. Worth a
-#   MISSING.md entry of its own rather than folding into this upgrade.
+# - `rust_decimal` feature: deliberately NOT enabled. decimal.Decimal already
+#   writes as a numeric cell: classify() extracts it as f64 via __float__
+#   (the earlier note here saying it became text was wrong; covered by
+#   tests/test_decimal_and_autofit.py). The feature would add a dependency
+#   for nothing, since Excel stores doubles regardless.
 #
 # MSRV history: rust-version was 1.85, not 1.83, before this upgrade.
 # Verified empirically in CI at the time, not inferred: with no
@@ -147,7 +138,7 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 # verification the 0.96 pin got; that verification could not be run
 # locally for the same toolchain reason, so this upgrade is validated
 # by CI (which has the real toolchain), not by a local build.
-rust_xlsxwriter = { version = "0.106.0", features = ["zmij", "constant_memory"] }
+rust_xlsxwriter = { version = "0.106.0", features = ["zmij", "constant_memory", "enhanced_autofit"] }
 
 # Native Arrow zero-copy DataFrame support (write_dataframe()). Reads
 # via the Arrow PyCapsule Interface (__arrow_c_stream__) -- no per-cell

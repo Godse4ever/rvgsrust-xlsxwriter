@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1]
+
+### Changed
+- `Worksheet.autofit()` now measures the *formatted* text (rust_xlsxwriter `enhanced_autofit`). Cells with number or date formats, e.g. `"dddd, mmmm d, yyyy"` or `"$#,##0.00"`, get correctly sized columns instead of too-narrow ones. Autofit widths for such columns will differ from earlier versions.
+
+### Tests
+- Added coverage showing `decimal.Decimal` is written as a numeric cell (it already was; no code change needed).
+
 ## [0.4.0]
 
 ### Added
