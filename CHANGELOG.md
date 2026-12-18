@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `add_worksheet(constant_memory=True)` and `set_tempdir()` now raise `OSError` when the temp directory can't be used (upstream `TempFileError`), instead of failing later or as `ValueError`.
 
 ### Added
+- Minimum supported Rust version is now 1.89 (required by `zip` 9.8+).
 - `Workbook.set_zip_compression_level(1-9)`, `Workbook.set_calculation_mode("automatic" | "manual" | "partial")`, `Workbook.set_tab_ratio(0-100)` and `Worksheet.set_hidden_zeroes(enable=True)`. Out-of-range or unknown values raise `ValueError`.
 
 ### Fixed (via upstream)

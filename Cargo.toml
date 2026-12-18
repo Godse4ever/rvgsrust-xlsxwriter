@@ -2,7 +2,7 @@
 name = "rvgsrust-xlsxwriter"
 version = "0.3.7"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 description = "Python bindings for rust_xlsxwriter -- a Rust-powered XLSX writer"
 repository = "https://github.com/Godse4ever/rvgsrust-xlsxwriter"
@@ -21,6 +21,8 @@ pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"] }
 # memory, rewrites a handful of `ht="..."` attributes, re-zips. Never
 # touches any entry this crate isn't specifically patching (those are
 # copied verbatim via raw_copy_file(), unchanged compression and all).
+# MSRV note: zip 9.8+ requires rustc 1.89, so rust-version above is 1.89
+# (rust_xlsxwriter 0.106 itself declares 1.88 but resolves zip ^9 to latest).
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 
 # rust_xlsxwriter 0.99.0 (upgraded from 0.98.2 -- breaking rename
