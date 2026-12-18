@@ -8696,9 +8696,11 @@ impl PivotTable {
             "compact" => L::Compact,
             "outline" => L::Outline,
             "tabular" => L::Tabular,
-            _ => return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            _ => {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "unknown pivot table layout '{layout}': expected 'compact', 'outline' or 'tabular'"
-            ))),
+            )))
+            }
         };
         slf.update(|t| t.set_layout(l));
         Ok(slf)
