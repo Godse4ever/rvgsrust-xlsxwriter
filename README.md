@@ -1071,6 +1071,12 @@ deliberate design win.
 
 ---
 
+## Known limitations
+
+- **Icon sets ignore `set_stop_if_true()`.** `ConditionalFormatIconSet.set_stop_if_true(True)` is accepted but nothing is written, because `rust_xlsxwriter` 0.105 and 0.106 dropped it for icon sets (0.99 wrote it). Other conditional format types are unaffected. This is an upstream bug, tracked in [MISSING.md](MISSING.md); it will be fixed when upstream fixes it.
+- **Pivot tables are built by Excel on open.** The computed pivot data isn't stored in the file, so previewers and libraries that don't refresh pivots show an empty one.
+- **Chart gridline formatting** (color, weight, dash) can't be set: upstream has no API for it. The on/off toggles are available.
+
 ## API Parity
 
 [MISSING.md](MISSING.md) tracks the exposed Python API against
