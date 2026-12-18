@@ -1,4 +1,4 @@
-# API parity gaps vs rust_xlsxwriter 0.99.0
+# API parity gaps vs rust_xlsxwriter 0.106.0
 
 Only open items below. Anything closed has been removed from this file
 rather than marked done, so this stays a to-do list, not a changelog —

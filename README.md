@@ -705,6 +705,30 @@ already collapsed. Groups can nest up to Excel's 7-level limit --
 group the outer range first, then the inner range, the normal way
 multi-level outlines are built.
 
+## Pivot tables
+
+```python
+from rvgsrust_xlsxwriter import PivotTable, PivotTableValueField
+
+pivot = (
+    PivotTable()
+    .set_data_source("Data!A1:D100")          # first row = headers
+    .add_row_field("Region")
+    .add_column_field("Product")
+    .add_value_field(
+        PivotTableValueField("Volume").set_function("sum").set_num_format("#,##0")
+    )
+    .set_style("medium9")
+)
+wb.add_worksheet("Pivot").add_pivot_table(2, 0, pivot)
+```
+
+Functions: `sum`, `count`, `average`, `max`, `min`, `product`, `count_numbers`, `stddev`, `stddevp`, `var`, `varp`. Layouts: `compact`, `outline`, `tabular`.
+
+**Limitation (upstream):** the pivot's computed data isn't stored in the file. Excel builds it from the source range when the file is opened (and asks to save on close). Viewers that don't refresh pivots on load, such as some previewers and libraries, show an empty pivot table.
+
+`Workbook.add_custom_ui(path)` embeds a custom ribbon `customUI` XML file.
+
 ## Sparklines
 
 ```python

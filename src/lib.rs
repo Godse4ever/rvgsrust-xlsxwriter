@@ -4068,6 +4068,19 @@ impl Worksheet {
                 .map(|_| ())
         })
     }
+
+    /// Add a pivot table anchored at (row, col). Excel builds the pivot
+    /// from the source data on open; nothing is written to the cells here.
+    fn add_pivot_table(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        pivot_table: &PivotTable,
+    ) -> PyResult<()> {
+        let t = pivot_table.inner.clone();
+        self.with_sheet(py, |sheet| sheet.add_pivot_table(row, col, &t).map(|_| ()))
+    }
 }
 
 // ============================================
@@ -4454,6 +4467,21 @@ impl Workbook {
             .try_borrow_mut()
             .map_err(|_| reentrant_workbook_err())?
             .set_tab_ratio(ratio);
+        Ok(())
+    }
+
+    /// Embed a custom ribbon UI (customUI XML) file in the workbook.
+    fn add_custom_ui(&self, path: &str) -> PyResult<()> {
+        if !std::path::Path::new(path).exists() {
+            return Err(PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
+                "file not found: '{path}'"
+            )));
+        }
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?
+            .add_custom_ui(path)
+            .map_err(xlsx_err_to_pyerr)?;
         Ok(())
     }
 
@@ -8444,12 +8472,269 @@ impl ChartDataLabel {
     }
 }
 
+// ============================================
+// PIVOT TABLES (rust_xlsxwriter 0.103+)
+// ============================================
+// Excel builds the pivot table from the source data when the file is
+// opened; the data itself isn't stored (upstream limitation, see its docs).
+// Applications that don't refresh pivots on load show an empty one.
+
+fn parse_pivot_style(s: &str) -> PyResult<rust_xlsxwriter::PivotTableStyle> {
+    use rust_xlsxwriter::PivotTableStyle as P;
+    match s.to_lowercase().as_str() {
+        "none" => Ok(P::None),
+        "light1" => Ok(P::Light1),
+        "light2" => Ok(P::Light2),
+        "light3" => Ok(P::Light3),
+        "light4" => Ok(P::Light4),
+        "light5" => Ok(P::Light5),
+        "light6" => Ok(P::Light6),
+        "light7" => Ok(P::Light7),
+        "light8" => Ok(P::Light8),
+        "light9" => Ok(P::Light9),
+        "light10" => Ok(P::Light10),
+        "light11" => Ok(P::Light11),
+        "light12" => Ok(P::Light12),
+        "light13" => Ok(P::Light13),
+        "light14" => Ok(P::Light14),
+        "light15" => Ok(P::Light15),
+        "light16" => Ok(P::Light16),
+        "light17" => Ok(P::Light17),
+        "light18" => Ok(P::Light18),
+        "light19" => Ok(P::Light19),
+        "light20" => Ok(P::Light20),
+        "light21" => Ok(P::Light21),
+        "light22" => Ok(P::Light22),
+        "light23" => Ok(P::Light23),
+        "light24" => Ok(P::Light24),
+        "light25" => Ok(P::Light25),
+        "light26" => Ok(P::Light26),
+        "light27" => Ok(P::Light27),
+        "light28" => Ok(P::Light28),
+        "medium1" => Ok(P::Medium1),
+        "medium2" => Ok(P::Medium2),
+        "medium3" => Ok(P::Medium3),
+        "medium4" => Ok(P::Medium4),
+        "medium5" => Ok(P::Medium5),
+        "medium6" => Ok(P::Medium6),
+        "medium7" => Ok(P::Medium7),
+        "medium8" => Ok(P::Medium8),
+        "medium9" => Ok(P::Medium9),
+        "medium10" => Ok(P::Medium10),
+        "medium11" => Ok(P::Medium11),
+        "medium12" => Ok(P::Medium12),
+        "medium13" => Ok(P::Medium13),
+        "medium14" => Ok(P::Medium14),
+        "medium15" => Ok(P::Medium15),
+        "medium16" => Ok(P::Medium16),
+        "medium17" => Ok(P::Medium17),
+        "medium18" => Ok(P::Medium18),
+        "medium19" => Ok(P::Medium19),
+        "medium20" => Ok(P::Medium20),
+        "medium21" => Ok(P::Medium21),
+        "medium22" => Ok(P::Medium22),
+        "medium23" => Ok(P::Medium23),
+        "medium24" => Ok(P::Medium24),
+        "medium25" => Ok(P::Medium25),
+        "medium26" => Ok(P::Medium26),
+        "medium27" => Ok(P::Medium27),
+        "medium28" => Ok(P::Medium28),
+        "dark1" => Ok(P::Dark1),
+        "dark2" => Ok(P::Dark2),
+        "dark3" => Ok(P::Dark3),
+        "dark4" => Ok(P::Dark4),
+        "dark5" => Ok(P::Dark5),
+        "dark6" => Ok(P::Dark6),
+        "dark7" => Ok(P::Dark7),
+        "dark8" => Ok(P::Dark8),
+        "dark9" => Ok(P::Dark9),
+        "dark10" => Ok(P::Dark10),
+        "dark11" => Ok(P::Dark11),
+        "dark12" => Ok(P::Dark12),
+        "dark13" => Ok(P::Dark13),
+        "dark14" => Ok(P::Dark14),
+        "dark15" => Ok(P::Dark15),
+        "dark16" => Ok(P::Dark16),
+        "dark17" => Ok(P::Dark17),
+        "dark18" => Ok(P::Dark18),
+        "dark19" => Ok(P::Dark19),
+        "dark20" => Ok(P::Dark20),
+        "dark21" => Ok(P::Dark21),
+        "dark22" => Ok(P::Dark22),
+        "dark23" => Ok(P::Dark23),
+        "dark24" => Ok(P::Dark24),
+        "dark25" => Ok(P::Dark25),
+        "dark26" => Ok(P::Dark26),
+        "dark27" => Ok(P::Dark27),
+        "dark28" => Ok(P::Dark28),
+        _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "unknown pivot table style '{s}': expected 'none', 'light1'..'light28', 'medium1'..'medium28' or 'dark1'..'dark28'"
+        ))),
+    }
+}
+
+fn parse_pivot_function(s: &str) -> PyResult<rust_xlsxwriter::PivotTableFunction> {
+    use rust_xlsxwriter::PivotTableFunction as F;
+    match s.to_lowercase().replace(['_', ' '], "").as_str() {
+        "sum" => Ok(F::Sum),
+        "count" => Ok(F::Count),
+        "average" | "avg" | "mean" => Ok(F::Average),
+        "max" => Ok(F::Max),
+        "min" => Ok(F::Min),
+        "product" => Ok(F::Product),
+        "countnumbers" | "countnums" => Ok(F::CountNumbers),
+        "stddev" => Ok(F::StdDev),
+        "stddevp" => Ok(F::StdDevP),
+        "var" => Ok(F::Var),
+        "varp" => Ok(F::VarP),
+        _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "unknown pivot table function '{s}': expected one of sum, count, average, max, min, product, count_numbers, stddev, stddevp, var, varp"
+        ))),
+    }
+}
+
+#[pyclass]
+struct PivotTableValueField {
+    inner: rust_xlsxwriter::PivotTableValueField,
+}
+
+#[pymethods]
+impl PivotTableValueField {
+    #[new]
+    fn py_new(field: &str) -> Self {
+        PivotTableValueField {
+            inner: rust_xlsxwriter::PivotTableValueField::new(field),
+        }
+    }
+
+    /// One of: sum (default), count, average, max, min, product,
+    /// count_numbers, stddev, stddevp, var, varp.
+    fn set_function<'a>(
+        mut slf: PyRefMut<'a, Self>,
+        function: &str,
+    ) -> PyResult<PyRefMut<'a, Self>> {
+        let f = parse_pivot_function(function)?;
+        slf.inner = slf.inner.clone().set_function(f);
+        Ok(slf)
+    }
+
+    fn set_custom_name<'a>(mut slf: PyRefMut<'a, Self>, name: &str) -> PyRefMut<'a, Self> {
+        slf.inner = slf.inner.clone().set_custom_name(name);
+        slf
+    }
+
+    fn set_num_format<'a>(mut slf: PyRefMut<'a, Self>, num_format: &str) -> PyRefMut<'a, Self> {
+        slf.inner = slf.inner.clone().set_num_format(num_format);
+        slf
+    }
+}
+
+#[pyclass]
+struct PivotTable {
+    inner: rust_xlsxwriter::PivotTable,
+}
+
+impl PivotTable {
+    fn update(
+        &mut self,
+        op: impl FnOnce(rust_xlsxwriter::PivotTable) -> rust_xlsxwriter::PivotTable,
+    ) {
+        let current = std::mem::replace(&mut self.inner, rust_xlsxwriter::PivotTable::new());
+        self.inner = op(current);
+    }
+}
+
+#[pymethods]
+impl PivotTable {
+    #[new]
+    fn py_new() -> Self {
+        PivotTable {
+            inner: rust_xlsxwriter::PivotTable::new(),
+        }
+    }
+
+    /// Source range as a string, e.g. "Sheet1!A1:D10" (first row = headers).
+    fn set_data_source<'a>(mut slf: PyRefMut<'a, Self>, source: &str) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.set_data_source(source));
+        slf
+    }
+
+    fn add_row_field<'a>(mut slf: PyRefMut<'a, Self>, name: &str) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.add_row_field(name));
+        slf
+    }
+
+    fn add_column_field<'a>(mut slf: PyRefMut<'a, Self>, name: &str) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.add_column_field(name));
+        slf
+    }
+
+    fn add_filter_field<'a>(mut slf: PyRefMut<'a, Self>, name: &str) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.add_filter_field(name));
+        slf
+    }
+
+    fn add_value_field<'a>(
+        mut slf: PyRefMut<'a, Self>,
+        value_field: &PivotTableValueField,
+    ) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.add_value_field(&value_field.inner));
+        slf
+    }
+
+    /// "none", "light1".."light28", "medium1".."medium28", "dark1".."dark28".
+    fn set_style<'a>(mut slf: PyRefMut<'a, Self>, style: &str) -> PyResult<PyRefMut<'a, Self>> {
+        let s = parse_pivot_style(style)?;
+        slf.update(|t| t.set_style(s));
+        Ok(slf)
+    }
+
+    /// "compact" (default), "outline" or "tabular".
+    fn set_layout<'a>(mut slf: PyRefMut<'a, Self>, layout: &str) -> PyResult<PyRefMut<'a, Self>> {
+        use rust_xlsxwriter::PivotTableLayout as L;
+        let l = match layout.to_lowercase().as_str() {
+            "compact" => L::Compact,
+            "outline" => L::Outline,
+            "tabular" => L::Tabular,
+            _ => {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "unknown pivot table layout '{layout}': expected 'compact', 'outline' or 'tabular'"
+            )))
+            }
+        };
+        slf.update(|t| t.set_layout(l));
+        Ok(slf)
+    }
+
+    fn set_row_grand_totals<'a>(mut slf: PyRefMut<'a, Self>, enable: bool) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.set_row_grand_totals(enable));
+        slf
+    }
+
+    fn set_column_grand_totals<'a>(
+        mut slf: PyRefMut<'a, Self>,
+        enable: bool,
+    ) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.set_column_grand_totals(enable));
+        slf
+    }
+
+    /// Field names for the source range, for sources whose header cells
+    /// aren't in the workbook (rarely needed).
+    fn set_field_names<'a>(mut slf: PyRefMut<'a, Self>, names: Vec<String>) -> PyRefMut<'a, Self> {
+        slf.update(|t| t.set_field_names(&names));
+        slf
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Workbook>()?;
     m.add_class::<Worksheet>()?;
     m.add_class::<Format>()?;
     m.add_class::<Table>()?;
+    m.add_class::<PivotTable>()?;
+    m.add_class::<PivotTableValueField>()?;
     m.add_class::<TableColumn>()?;
     m.add_class::<DataValidation>()?;
     m.add_class::<ProtectionOptions>()?;
