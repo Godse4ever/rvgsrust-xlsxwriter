@@ -163,17 +163,9 @@ def test_group_rows_after_rows_already_written_raises_in_constant_memory():
             os.remove(path)
 
 
-def test_group_rows_in_constant_memory_sets_sheet_level_max_only():
-    # Verified, not assumed: in constant_memory mode, individual <row>
-    # elements do NOT get an outlineLevel attribute at all -- only
-    # <sheetFormatPr outlineLevelRow="N"/> (the sheet-wide maximum
-    # level) is written. This is an upstream constant_memory streaming
-    # limitation, not something this binding can currently work around
-    # without writing worksheet XML itself. group_rows() still doesn't
-    # raise and still records the correct max level, which is why it's
-    # not rejected outright -- but the per-row visual grouping in Excel
-    # will not actually appear when constant_memory=True is used. This
-    # is documented as a known limitation, not silently left unverified.
+def test_group_rows_in_constant_memory_writes_per_row_levels():
+    # Fixed upstream in rust_xlsxwriter 0.105 (#228): constant_memory rows
+    # now carry their own outlineLevel, not just the sheet-wide maximum.
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
         path = tf.name
     try:
@@ -187,8 +179,8 @@ def test_group_rows_in_constant_memory_sets_sheet_level_max_only():
         with zipfile.ZipFile(path) as z:
             sheet = z.read("xl/worksheets/sheet1.xml").decode("utf-8")
         assert 'outlineLevelRow="2"' in sheet
-        assert 'outlineLevel="1"' not in sheet
-        assert 'outlineLevel="2"' not in sheet
+        assert '<row r="1" ' in sheet and 'outlineLevel="1"' in sheet
+        assert 'outlineLevel="2"' in sheet
     finally:
         if os.path.exists(path):
             os.remove(path)

@@ -125,12 +125,13 @@ def test_set_active():
 
 def test_set_first_tab():
     # Only visible in workbook.xml, and only when the flagged sheet isn't
-    # already the first one.
+    # already the first one. firstSheet is zero-based (off-by-one fixed
+    # upstream in 0.102, #208).
     def build(ws1, ws2):
         ws2.set_first_tab(True)
 
     _, workbook_xml = _xml(build, n_sheets=2)
-    assert 'firstSheet="2"' in workbook_xml
+    assert 'firstSheet="1"' in workbook_xml
 
 
 def test_set_right_to_left():

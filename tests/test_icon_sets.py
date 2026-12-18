@@ -183,6 +183,11 @@ def test_custom_icon_no_icon_and_greater_than():
 # ---------------------------- common CF settings ----------------------------
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="rust_xlsxwriter 0.105/0.106 accepts set_stop_if_true() on icon "
+    "sets but no longer writes stopIfTrue (worked in 0.99). Upstream bug.",
+)
 def test_multi_range_and_stop_if_true():
     def build(ws):
         cf = ConditionalFormatIconSet()
