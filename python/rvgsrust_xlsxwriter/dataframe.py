@@ -54,7 +54,21 @@ except ImportError:
     HAS_PANDAS = False
 
 
-def _write_dataframe_per_cell(worksheet, columns, rows, row, col, header_format, column_formats):
+def _is_missing(value):
+    """True for the missing-value markers pandas uses inside float/object
+    columns: NaN, pd.NA and pd.NaT. The fast path writes these as blank
+    cells (via Arrow nulls); the per-cell path must do the same, otherwise
+    NaN becomes the text "NAN" and pd.NA the text "<NA>" in a numeric column.
+    """
+    if value is None:
+        return True
+    if isinstance(value, float):
+        return value != value
+    return type(value).__name__ in ("NAType", "NaTType")
+
+
+def _write_dataframe_per_cell(worksheet, columns, rows, row, col, header_format, column_formats,
+                              missing_as_blank=False):
     """Slow path: one write() call per cell. Used only when
     write_dataframe() rejects a column type it doesn't support yet.
     """
@@ -62,6 +76,8 @@ def _write_dataframe_per_cell(worksheet, columns, rows, row, col, header_format,
         worksheet.write(row, col + i, col_name, header_format)
     for r_idx, row_data in enumerate(rows):
         for c_idx, value in enumerate(row_data):
+            if missing_as_blank and _is_missing(value):
+                value = None
             fmt = None
             if column_formats and columns[c_idx] in column_formats:
                 fmt = column_formats[columns[c_idx]]
@@ -153,5 +169,13 @@ def write_pandas_dataframe(worksheet, df, row=0, col=0, header_format=None, colu
         # wouldn't fix an unknown column name either.
         pass
 
-    rows = (row_data for _, row_data in df.iterrows())
-    _write_dataframe_per_cell(worksheet, columns, rows, row, col, header_format, column_formats)
+    # itertuples() keeps each column's own dtype. The previous iterrows()
+    # built one Series per row, which coerces every value in the row to a
+    # common dtype (ints to floats next to a float column, anything to
+    # object next to a string), corrupting large ints and turning
+    # timestamps into objects.
+    rows = df.itertuples(index=False, name=None)
+    _write_dataframe_per_cell(
+        worksheet, columns, rows, row, col, header_format, column_formats,
+        missing_as_blank=True,
+    )

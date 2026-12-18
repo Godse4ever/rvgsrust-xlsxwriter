@@ -649,6 +649,32 @@ enum CellValue<'a> {
     // Date is whole-day (yyyy-mm-dd); DateTime carries a time component.
     Date(f64),
     DateTime(f64),
+    // datetime.time as a fraction of a day, shown as hh:mm:ss. Previously
+    // anything that wasn't a number/str/date fell through to str() and was
+    // written as TEXT ("13:30:15"), which can't be summed or sorted as a
+    // time. Duration is a datetime.timedelta in days, shown as [h]:mm:ss
+    // so values over 24h don't wrap.
+    Time(f64),
+    Duration(f64),
+}
+
+/// Largest integer an f64 holds exactly. Excel stores every number as a
+/// double, so integers beyond this silently lose their low digits.
+const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0;
+
+fn warn_unsafe_ints(py: Python<'_>, what: &str) -> PyResult<()> {
+    let cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
+    PyErr::warn_bound(
+        py,
+        cls.as_any(),
+        &format!(
+            "{what} contains integers beyond 2**53 (9,007,199,254,740,992). Excel \
+             stores numbers as 64-bit floats, so these lose their low digits in \
+             the file (e.g. 2**60+1 is saved as 2**60). Convert such IDs to \
+             strings first if you need every digit."
+        ),
+        1,
+    )
 }
 
 // Excel's day-zero is 1899-12-30; the Unix epoch (1970-01-01) is serial
@@ -673,6 +699,9 @@ fn classify(value: &Bound<'_, PyAny>) -> PyResult<CellValue<'static>> {
         // numbers instead of real boolean cells.
         Ok(CellValue::Bool(b))
     } else if let Ok(f) = value.extract::<f64>() {
+        if f.abs() > MAX_SAFE_INT && value.is_instance_of::<pyo3::types::PyInt>() {
+            warn_unsafe_ints(value.py(), "write(): a value")?;
+        }
         // Numeric checks before the String check: strings don't have
         // __float__/__index__, so this never misclassifies a string --
         // it just avoids paying for a failed String-extraction attempt
@@ -688,6 +717,8 @@ fn classify(value: &Bound<'_, PyAny>) -> PyResult<CellValue<'static>> {
         Ok(CellValue::Num(f))
     } else if let Ok(s) = value.extract::<String>() {
         Ok(CellValue::Str(Cow::Owned(s)))
+    } else if let Some(cv) = classify_special(value)? {
+        Ok(cv)
     } else if value.hasattr("toordinal")? {
         // datetime.date, datetime.datetime, and pandas.Timestamp all
         // implement toordinal() -- the standard Python date protocol
@@ -709,8 +740,55 @@ fn classify(value: &Bound<'_, PyAny>) -> PyResult<CellValue<'static>> {
             let edt = extract_excel_date(value)?;
             Ok(CellValue::Date(edt.to_excel()))
         }
+    } else if value.hasattr("total_seconds")? {
+        // datetime.timedelta / pandas.Timedelta
+        let secs: f64 = value.call_method0("total_seconds")?.extract()?;
+        Ok(CellValue::Duration(secs / 86_400.0))
+    } else if value.hasattr("hour")? && value.hasattr("microsecond")? {
+        // datetime.time (date-likes were handled above via toordinal)
+        let h: f64 = value.getattr("hour")?.extract()?;
+        let m: f64 = value.getattr("minute")?.extract()?;
+        let sec: f64 = value.getattr("second")?.extract()?;
+        let us: f64 = value.getattr("microsecond")?.extract()?;
+        Ok(CellValue::Time(
+            (h * 3600.0 + m * 60.0 + sec + us / 1e6) / 86_400.0,
+        ))
     } else {
         Ok(CellValue::Str(Cow::Owned(value.str()?.to_string())))
+    }
+}
+
+/// Values that must be recognised BEFORE the generic toordinal/str paths:
+/// pandas missing-value singletons (NA, NaT -- NaT even claims toordinal and
+/// then crashes) and numpy datetime64/timedelta64 scalars (which otherwise
+/// become their repr text). Returns None for everything else.
+fn classify_special(value: &Bound<'_, PyAny>) -> PyResult<Option<CellValue<'static>>> {
+    let ty = value.get_type();
+    let name = ty.name()?.to_string();
+    match name.as_str() {
+        "NAType" | "NaTType" => Ok(Some(CellValue::Blank)),
+        "datetime64" | "timedelta64" => {
+            let unit = if name == "datetime64" {
+                "datetime64[us]"
+            } else {
+                "timedelta64[us]"
+            };
+            let item = value
+                .call_method1("astype", (unit,))?
+                .call_method0("item")?;
+            if item.is_none() {
+                return Ok(Some(CellValue::Blank)); // numpy NaT
+            }
+            if item.extract::<i64>().is_ok() {
+                // numpy returns a bare int when the value is outside
+                // Python's datetime range.
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "{name} value is outside the range Excel can represent"
+                )));
+            }
+            classify(&item).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -757,6 +835,26 @@ fn write_value(
         // (see write_dataframe()'s col_fmts_owned above) so a bare
         // classify()-routed write (ws.write(), write_row(), etc. with
         // no format arg) still round-trips as a real date.
+        (CellValue::Time(n), f) => {
+            let fmt = match f {
+                Some(f) if has_num_format(f) => f.clone(),
+                Some(f) => f.clone().set_num_format("hh:mm:ss"),
+                None => RustFormat::new().set_num_format("hh:mm:ss"),
+            };
+            sheet
+                .write_number_with_format(row, col, *n, &fmt)
+                .map(|_| ())
+        }
+        (CellValue::Duration(n), f) => {
+            let fmt = match f {
+                Some(f) if has_num_format(f) => f.clone(),
+                Some(f) => f.clone().set_num_format("[h]:mm:ss"),
+                None => RustFormat::new().set_num_format("[h]:mm:ss"),
+            };
+            sheet
+                .write_number_with_format(row, col, *n, &fmt)
+                .map(|_| ())
+        }
         (CellValue::Date(n), None) => {
             let edt = ExcelDateTime::from_serial_datetime(*n)?;
             let default_fmt = RustFormat::new().set_num_format("yyyy-mm-dd");
@@ -2455,6 +2553,7 @@ impl Worksheet {
 
         let mut row_cursor = start_row;
         let mut started = false;
+        let mut warned_big_int = false;
 
         for batch in reader {
             let batch: RecordBatch = batch.map_err(to_pyerr)?;
@@ -2532,6 +2631,26 @@ impl Worksheet {
             // it.
             let col_fmts: Vec<Option<&RustFormat>> =
                 col_fmts_owned.iter().map(|f| f.as_ref()).collect();
+
+            // Int64/UInt64 values beyond 2**53 can't be stored exactly in
+            // Excel. min/max are vectorised, so this is cheap next to the
+            // per-cell writes; warn once per write_dataframe() call.
+            if !warned_big_int {
+                let unsafe_int = columns.iter().any(|c| match c {
+                    ArrowColumn::Int64(a) => {
+                        arrow::compute::min(*a).is_some_and(|v| (v as f64) < -MAX_SAFE_INT)
+                            || arrow::compute::max(*a).is_some_and(|v| (v as f64) > MAX_SAFE_INT)
+                    }
+                    ArrowColumn::UInt64(a) => {
+                        arrow::compute::max(*a).is_some_and(|v| (v as f64) > MAX_SAFE_INT)
+                    }
+                    _ => false,
+                });
+                if unsafe_int {
+                    warned_big_int = true;
+                    Python::with_gil(|py| warn_unsafe_ints(py, "write_dataframe(): a column"))?;
+                }
+            }
 
             for r in 0..batch.num_rows() {
                 for (c, col) in columns.iter().enumerate() {
