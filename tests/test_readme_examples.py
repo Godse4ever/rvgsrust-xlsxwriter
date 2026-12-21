@@ -37,7 +37,7 @@ money_format = wb.add_format(); header_fmt = wb.add_format(); fmt = wb.add_forma
 
 
 def _blocks():
-    text = README.read_text()
+    text = README.read_text(encoding="utf-8")
     return [(text[: m.start()].count("\n") + 2, m.group(1)) for m in re.finditer(r"```python\n(.*?)```", text, re.S)]
 
 

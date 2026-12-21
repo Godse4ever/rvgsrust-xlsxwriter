@@ -19,7 +19,7 @@ LIB_RS = Path(__file__).resolve().parent.parent / "src" / "lib.rs"
 
 
 def _stub_classes():
-    return [n for n in ast.parse(STUB.read_text()).body if isinstance(n, ast.ClassDef)]
+    return [n for n in ast.parse(STUB.read_text(encoding="utf-8")).body if isinstance(n, ast.ClassDef)]
 
 
 def _returns(f):
@@ -28,7 +28,7 @@ def _returns(f):
 
 @pytest.mark.skipif(not LIB_RS.exists(), reason="Rust source not shipped (sdist/installed test run)")
 def test_stub_return_annotations_match_rust_signatures():
-    src = LIB_RS.read_text()
+    src = LIB_RS.read_text(encoding="utf-8")
     rust = {}
     for m in re.finditer(r"#\[pymethods\]\s*impl\s+(\w+)\s*\{", src):
         i, d = m.end(), 1
@@ -56,7 +56,7 @@ def test_stub_return_annotations_match_rust_signatures():
 
 
 def test_stub_return_annotations_match_runtime_behaviour():
-    tree = ast.parse(STUB.read_text())
+    tree = ast.parse(STUB.read_text(encoding="utf-8"))
     literals = {}
     for n in tree.body:
         if isinstance(n, ast.Assign) and isinstance(n.value, ast.Subscript) \
@@ -101,7 +101,7 @@ def test_every_name_in___all___is_declared_in_the_package_stub():
     """`from rvgsrust_xlsxwriter import Shape` worked at runtime but failed
     type checking because the name was missing from __init__.pyi."""
     pkg = importlib.import_module("rvgsrust_xlsxwriter")
-    tree = ast.parse(STUB.with_name("__init__.pyi").read_text())
+    tree = ast.parse(STUB.with_name("__init__.pyi").read_text(encoding="utf-8"))
     declared = set()
     for n in tree.body:
         if isinstance(n, ast.ImportFrom):
@@ -115,6 +115,6 @@ def test_every_name_in___all___is_declared_in_the_package_stub():
 
 
 def test_every_stub_class_exists_at_runtime():
-    tree = ast.parse(STUB.read_text())
+    tree = ast.parse(STUB.read_text(encoding="utf-8"))
     missing = [n.name for n in tree.body if isinstance(n, ast.ClassDef) and not hasattr(core, n.name)]
     assert not missing, missing
