@@ -442,6 +442,113 @@ fn load_image(image_path: &str) -> PyResult<rust_xlsxwriter::Image> {
     rust_xlsxwriter::Image::new(image_path).map_err(xlsx_err_to_pyerr)
 }
 
+/// An image argument is either a file path (str) or an `Image` object
+/// (which can carry scaling, alt text, a hyperlink, ...).
+fn image_arg(value: &Bound<'_, PyAny>) -> PyResult<rust_xlsxwriter::Image> {
+    if let Ok(img) = value.downcast::<Image>() {
+        return Ok(img.borrow().inner.clone());
+    }
+    if let Ok(path) = value.extract::<String>() {
+        return load_image(&path);
+    }
+    Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+        "expected an image file path (str) or an Image object",
+    ))
+}
+
+#[pyclass]
+#[derive(Clone)]
+struct Image {
+    inner: rust_xlsxwriter::Image,
+}
+
+#[pymethods]
+impl Image {
+    /// Load an image from a file path (PNG, JPEG, GIF, BMP, WebP).
+    #[new]
+    fn py_new(path: &str) -> PyResult<Self> {
+        Ok(Image {
+            inner: load_image(path)?,
+        })
+    }
+
+    /// Load an image from bytes already in memory.
+    #[staticmethod]
+    fn from_bytes(data: &[u8]) -> PyResult<Self> {
+        Ok(Image {
+            inner: rust_xlsxwriter::Image::new_from_buffer(data).map_err(xlsx_err_to_pyerr)?,
+        })
+    }
+
+    fn set_width(&mut self, width: u32) {
+        self.inner = self.inner.clone().set_width(width);
+    }
+
+    fn set_height(&mut self, height: u32) {
+        self.inner = self.inner.clone().set_height(height);
+    }
+
+    fn set_scale_width(&mut self, scale: f64) {
+        self.inner = self.inner.clone().set_scale_width(scale);
+    }
+
+    fn set_scale_height(&mut self, scale: f64) {
+        self.inner = self.inner.clone().set_scale_height(scale);
+    }
+
+    /// Scale to fit inside width x height pixels, optionally keeping the
+    /// aspect ratio.
+    #[pyo3(signature = (width, height, keep_aspect_ratio=true))]
+    fn set_scale_to_size(&mut self, width: f64, height: f64, keep_aspect_ratio: bool) {
+        self.inner = self
+            .inner
+            .clone()
+            .set_scale_to_size(width, height, keep_aspect_ratio);
+    }
+
+    fn set_alt_text(&mut self, alt_text: &str) {
+        self.inner = self.inner.clone().set_alt_text(alt_text);
+    }
+
+    #[pyo3(signature = (enable=true))]
+    fn set_decorative(&mut self, enable: bool) {
+        self.inner = self.inner.clone().set_decorative(enable);
+    }
+
+    /// One of move_and_size_with_cells, move_but_dont_size_with_cells
+    /// (default for images), dont_move_or_size_with_cells or
+    /// move_and_size_with_cells_after.
+    fn set_object_movement(&mut self, option: &str) -> PyResult<()> {
+        let parsed = parse_object_movement(option)?;
+        self.inner = self.inner.clone().set_object_movement(parsed);
+        Ok(())
+    }
+
+    /// Make the image a hyperlink (URL, `internal:Sheet1!A1` or `external:`).
+    fn set_url(&mut self, url: &str) -> PyResult<()> {
+        self.inner = self.inner.clone().set_url(url).map_err(xlsx_err_to_pyerr)?;
+        Ok(())
+    }
+
+    /// The image file's own size in pixels and DPI (as measured from the
+    /// file, not affected by set_width()/set_scale_*()).
+    fn width(&self) -> f64 {
+        self.inner.width()
+    }
+
+    fn height(&self) -> f64 {
+        self.inner.height()
+    }
+
+    fn width_dpi(&self) -> f64 {
+        self.inner.width_dpi()
+    }
+
+    fn height_dpi(&self) -> f64 {
+        self.inner.height_dpi()
+    }
+}
+
 fn parse_header_image_position(name: &str) -> PyResult<rust_xlsxwriter::HeaderImagePosition> {
     use rust_xlsxwriter::HeaderImagePosition as P;
     match name.to_ascii_lowercase().as_str() {
@@ -815,26 +922,6 @@ fn write_value(
             sheet.write_boolean_with_format(row, col, *b, f).map(|_| ())
         }
         (CellValue::Bool(b), None) => sheet.write_boolean(row, col, *b).map(|_| ()),
-        // from_serial_datetime() range-checks against 0.0..2_958_466.0
-        // (Excel years 1900-9999) and returns Err outside it, so dates
-        // Excel physically cannot represent surface as a Python
-        // exception rather than being silently clamped or wrapped.
-        (CellValue::Date(n) | CellValue::DateTime(n), Some(f)) => {
-            let edt = ExcelDateTime::from_serial_datetime(*n)?;
-            sheet.write_datetime_with_format(row, col, &edt, f)?;
-            Ok(())
-        }
-        // No format supplied: a date/datetime cell is, at the OOXML
-        // level, nothing but a plain number -- there's no distinct
-        // "date" cell type. Without a date-shaped number format, Excel
-        // renders the bare serial (e.g. "45455") and readers like
-        // openpyxl hand it back as a float, not a date, which would
-        // silently defeat the entire point of classify() detecting the
-        // date in the first place. Apply the same default formats
-        // already used for unformatted date/datetime Arrow columns
-        // (see write_dataframe()'s col_fmts_owned above) so a bare
-        // classify()-routed write (ws.write(), write_row(), etc. with
-        // no format arg) still round-trips as a real date.
         (CellValue::Time(n), f) => {
             let fmt = match f {
                 Some(f) if has_num_format(f) => f.clone(),
@@ -855,6 +942,46 @@ fn write_value(
                 .write_number_with_format(row, col, *n, &fmt)
                 .map(|_| ())
         }
+        // from_serial_datetime() range-checks against 0.0..2_958_466.0
+        // (Excel years 1900-9999) and returns Err outside it, so dates
+        // Excel physically cannot represent surface as a Python
+        // exception rather than being silently clamped or wrapped.
+        // A caller's Format that sets no number format (say, only bold or a
+        // fill) used to leave the cell showing the bare serial number
+        // ("45293"). The default date/datetime format is now filled in
+        // underneath it, as write_dataframe() already did; a Format that
+        // does set a number format is used untouched.
+        (CellValue::Date(n), Some(f)) => {
+            let edt = ExcelDateTime::from_serial_datetime(*n)?;
+            if has_num_format(f) {
+                sheet.write_datetime_with_format(row, col, &edt, f)?;
+            } else {
+                let merged = f.clone().set_num_format("yyyy-mm-dd");
+                sheet.write_datetime_with_format(row, col, &edt, &merged)?;
+            }
+            Ok(())
+        }
+        (CellValue::DateTime(n), Some(f)) => {
+            let edt = ExcelDateTime::from_serial_datetime(*n)?;
+            if has_num_format(f) {
+                sheet.write_datetime_with_format(row, col, &edt, f)?;
+            } else {
+                let merged = f.clone().set_num_format("yyyy-mm-dd hh:mm:ss");
+                sheet.write_datetime_with_format(row, col, &edt, &merged)?;
+            }
+            Ok(())
+        }
+        // No format supplied: a date/datetime cell is, at the OOXML
+        // level, nothing but a plain number -- there's no distinct
+        // "date" cell type. Without a date-shaped number format, Excel
+        // renders the bare serial (e.g. "45455") and readers like
+        // openpyxl hand it back as a float, not a date, which would
+        // silently defeat the entire point of classify() detecting the
+        // date in the first place. Apply the same default formats
+        // already used for unformatted date/datetime Arrow columns
+        // (see write_dataframe()'s col_fmts_owned above) so a bare
+        // classify()-routed write (ws.write(), write_row(), etc. with
+        // no format arg) still round-trips as a real date.
         (CellValue::Date(n), None) => {
             let edt = ExcelDateTime::from_serial_datetime(*n)?;
             let default_fmt = RustFormat::new().set_num_format("yyyy-mm-dd");
@@ -1437,12 +1564,8 @@ impl Format {
 
     /// Sets superscript/subscript rendering: "none" (default),
     /// "superscript", or "subscript". Useful for chemical formulas,
-    /// footnote markers, etc. set_font_scheme() (theme font role:
-    /// body/headings/none) is intentionally not exposed -- upstream's
-    /// own doc comment calls it "rarely, if ever, required when using
-    /// Excel", and it's an odd fit for a format-building API since it
-    /// describes a font's role in the workbook's theme rather than a
-    /// property of the specific cell being formatted.
+    /// footnote markers, etc. (set_font_scheme() covers the theme font
+    /// role: body / headings / none.)
     fn set_font_script<'a>(
         mut slf: PyRefMut<'a, Self>,
         script: &str,
@@ -1633,6 +1756,38 @@ impl Format {
     fn set_num_format<'a>(mut slf: PyRefMut<'a, Self>, format: &str) -> PyRefMut<'a, Self> {
         slf.update(|f| f.set_num_format(format));
         slf
+    }
+
+    /// One of Excel's built-in number format indexes (0-49), e.g. 14 for
+    /// the locale's short date.
+    fn set_num_format_index<'a>(
+        mut slf: PyRefMut<'a, Self>,
+        index: u8,
+    ) -> PyResult<PyRefMut<'a, Self>> {
+        if index > 49 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "number format index {index} outside range: 0 <= index <= 49"
+            )));
+        }
+        slf.update(|f| f.set_num_format_index(index));
+        Ok(slf)
+    }
+
+    /// "body" (default), "headings" or "none" -- which theme font family
+    /// the font belongs to.
+    fn set_font_scheme<'a>(
+        mut slf: PyRefMut<'a, Self>,
+        scheme: &str,
+    ) -> PyResult<PyRefMut<'a, Self>> {
+        use rust_xlsxwriter::FontScheme as S;
+        let parsed = match scheme.to_ascii_lowercase().as_str() {
+            "body" => S::Body,
+            "headings" => S::Headings,
+            "none" => S::None,
+            other => return Err(cf_type_err("font scheme", other, "body, headings, none")),
+        };
+        slf.update(|f| f.set_font_scheme(parsed));
+        Ok(slf)
     }
 
     fn set_align<'a>(mut slf: PyRefMut<'a, Self>, align: &str) -> PyRefMut<'a, Self> {
@@ -2160,6 +2315,59 @@ impl Worksheet {
         self.with_sheet(py, |sheet| {
             for (i, cv) in classified.iter().enumerate() {
                 write_value(sheet, row + i as u32, col, cv, fmt)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Write a list of columns (each a list of values) starting at
+    /// (row, col): `columns[0]` goes down column `col`, `columns[1]` down
+    /// `col + 1`, and so on. The column-wise counterpart of write_rows().
+    #[pyo3(signature = (row, col, columns, format=None))]
+    fn write_columns(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        columns: &Bound<'_, PyList>,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        let fmt = format.map(|f| &f.inner);
+        let mut classified: Vec<Vec<CellValue>> = Vec::with_capacity(columns.len());
+        let mut max_len = 0usize;
+        for column in columns.iter() {
+            let column = column.downcast::<PyList>().map_err(|_| {
+                PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "write_columns() expects a list of lists (one list per column)",
+                )
+            })?;
+            let mut vals = Vec::with_capacity(column.len());
+            for v in column.iter() {
+                vals.push(classify(&v)?);
+            }
+            max_len = max_len.max(vals.len());
+            classified.push(vals);
+        }
+        if (col as usize) + classified.len().saturating_sub(1) > u16::MAX as usize {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "write_columns(): the columns run past the last worksheet column",
+            ));
+        }
+        if max_len > 0 {
+            self.check_row_order_range(row, row + (max_len as u32 - 1))?;
+        }
+        // Row-major order, not column by column: constant_memory and
+        // low_memory worksheets stream each row out as soon as a later one
+        // is started, and silently ignore (with only a stderr line) any
+        // write to a row that was already flushed. Walking the rows keeps
+        // every cell in a legal order in every mode.
+        self.with_sheet(py, |sheet| {
+            for i in 0..max_len {
+                for (c, vals) in classified.iter().enumerate() {
+                    if let Some(cv) = vals.get(i) {
+                        write_value(sheet, row + i as u32, col + c as u16, cv, fmt)?;
+                    }
+                }
             }
             Ok(())
         })
@@ -3639,6 +3847,103 @@ impl Worksheet {
         })
     }
 
+    /// Legacy (CSE) array formula over a range, e.g.
+    /// write_array_formula(0, 0, 2, 0, "{=SUM(B1:C3*B1:C3)}").
+    #[pyo3(signature = (first_row, first_col, last_row, last_col, formula, format=None))]
+    fn write_array_formula(
+        &self,
+        py: Python<'_>,
+        first_row: u32,
+        first_col: u16,
+        last_row: u32,
+        last_col: u16,
+        formula: &str,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        self.check_row_order(first_row)?;
+        self.with_sheet(py, |sheet| {
+            match format {
+                Some(f) => sheet.write_array_formula_with_format(
+                    first_row, first_col, last_row, last_col, formula, &f.inner,
+                ),
+                None => {
+                    sheet.write_array_formula(first_row, first_col, last_row, last_col, formula)
+                }
+            }
+            .map(|_| ())
+        })
+    }
+
+    /// Dynamic-array formula over an explicit spill range.
+    #[pyo3(signature = (first_row, first_col, last_row, last_col, formula, format=None))]
+    fn write_dynamic_array_formula(
+        &self,
+        py: Python<'_>,
+        first_row: u32,
+        first_col: u16,
+        last_row: u32,
+        last_col: u16,
+        formula: &str,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        self.check_row_order(first_row)?;
+        self.with_sheet(py, |sheet| {
+            match format {
+                Some(f) => sheet.write_dynamic_array_formula_with_format(
+                    first_row, first_col, last_row, last_col, formula, &f.inner,
+                ),
+                None => sheet
+                    .write_dynamic_array_formula(first_row, first_col, last_row, last_col, formula),
+            }
+            .map(|_| ())
+        })
+    }
+
+    /// Dynamic formula in a single cell (spills as far as Excel needs).
+    #[pyo3(signature = (row, col, formula, format=None))]
+    fn write_dynamic_formula(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        formula: &str,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        self.check_row_order(row)?;
+        self.with_sheet(py, |sheet| {
+            match format {
+                Some(f) => sheet.write_dynamic_formula_with_format(row, col, formula, &f.inner),
+                None => sheet.write_dynamic_formula(row, col, formula),
+            }
+            .map(|_| ())
+        })
+    }
+
+    /// Default cell format, row height (pixels) and column width (pixels)
+    /// for the whole sheet. Call before writing with any other format.
+    fn set_default_format(
+        &self,
+        py: Python<'_>,
+        format: &Format,
+        row_height: u32,
+        col_width: u32,
+    ) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet
+                .set_default_format(&format.inner, row_height, col_width)
+                .map(|_| ())
+        })
+    }
+
+    /// hide() is set_hidden(True); set_hidden(False) unhides.
+    #[pyo3(signature = (enable=true))]
+    fn set_hidden(&self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_hidden(enable);
+            Ok(())
+        })
+    }
+
     // Writes a genuine Excel error-typed cell (t="e" in the XML, and
     // openpyxl reads it back as cell.data_type == "e") rather than a
     // string that merely looks like an error. Excel has no way to write
@@ -3892,9 +4197,15 @@ impl Worksheet {
         })
     }
 
-    fn insert_image(&self, py: Python<'_>, row: u32, col: u16, image_path: &str) -> PyResult<()> {
+    fn insert_image(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        image_path: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         self.check_row_order(row)?;
-        let image = load_image(image_path)?;
+        let image = image_arg(image_path)?;
         self.with_sheet(py, |sheet| sheet.insert_image(row, col, &image).map(|_| ()))
     }
 
@@ -3903,12 +4214,12 @@ impl Worksheet {
         py: Python<'_>,
         row: u32,
         col: u16,
-        image_path: &str,
+        image_path: &Bound<'_, PyAny>,
         x_offset: u32,
         y_offset: u32,
     ) -> PyResult<()> {
         self.check_row_order(row)?;
-        let image = load_image(image_path)?;
+        let image = image_arg(image_path)?;
         self.with_sheet(py, |sheet| {
             sheet
                 .insert_image_with_offset(row, col, &image, x_offset, y_offset)
@@ -3918,9 +4229,15 @@ impl Worksheet {
 
     // "Place in Cell" -- only renders in Excel 365 (2023+); older Excel
     // shows #VALUE!. insert_image_fit_to_cell() below works everywhere.
-    fn embed_image(&self, py: Python<'_>, row: u32, col: u16, image_path: &str) -> PyResult<()> {
+    fn embed_image(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        image_path: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         self.check_row_order(row)?;
-        let image = load_image(image_path)?;
+        let image = image_arg(image_path)?;
         self.with_sheet(py, |sheet| sheet.embed_image(row, col, &image).map(|_| ()))
     }
 
@@ -3930,11 +4247,11 @@ impl Worksheet {
         py: Python<'_>,
         row: u32,
         col: u16,
-        image_path: &str,
+        image_path: &Bound<'_, PyAny>,
         format: &Format,
     ) -> PyResult<()> {
         self.check_row_order(row)?;
-        let image = load_image(image_path)?;
+        let image = image_arg(image_path)?;
         self.with_sheet(py, |sheet| {
             sheet
                 .embed_image_with_format(row, col, &image, &format.inner)
@@ -3951,11 +4268,11 @@ impl Worksheet {
         py: Python<'_>,
         row: u32,
         col: u16,
-        image_path: &str,
+        image_path: &Bound<'_, PyAny>,
         keep_aspect_ratio: bool,
     ) -> PyResult<()> {
         self.check_row_order(row)?;
-        let image = load_image(image_path)?;
+        let image = image_arg(image_path)?;
         self.with_sheet(py, |sheet| {
             sheet
                 .insert_image_fit_to_cell(row, col, &image, keep_aspect_ratio)
@@ -3968,10 +4285,10 @@ impl Worksheet {
         py: Python<'_>,
         row: u32,
         col: u16,
-        image_path: &str,
+        image_path: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         self.check_row_order(row)?;
-        let image = load_image(image_path)?;
+        let image = image_arg(image_path)?;
         self.with_sheet(py, |sheet| {
             sheet
                 .insert_image_fit_to_cell_centered(row, col, &image)
@@ -3981,8 +4298,12 @@ impl Worksheet {
 
     // No row-order guard: this sets a whole-sheet background, not a
     // per-row object.
-    fn insert_background_image(&self, py: Python<'_>, image_path: &str) -> PyResult<()> {
-        let image = load_image(image_path)?;
+    fn insert_background_image(
+        &self,
+        py: Python<'_>,
+        image_path: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let image = image_arg(image_path)?;
         self.with_sheet(py, |sheet| {
             sheet.insert_background_image(&image);
             Ok(())
@@ -4107,9 +4428,126 @@ impl Worksheet {
         self.with_sheet(py, |sheet| sheet.set_vba_name(name).map(|_| ()))
     }
 
-    fn autofit(&self, py: Python<'_>) -> PyResult<()> {
+    /// Fit every column to its contents. With `max_width` (in pixels) no
+    /// column grows wider than that, which keeps a column of long free-text
+    /// answers from stretching to Excel's 255-character maximum.
+    #[pyo3(signature = (max_width=None))]
+    fn autofit(&self, py: Python<'_>, max_width: Option<u32>) -> PyResult<()> {
         self.with_sheet(py, |sheet| {
+            if let Some(w) = max_width {
+                sheet.set_autofit_max_width(w);
+            }
             sheet.autofit();
+            Ok(())
+        })
+    }
+
+    /// Mark a column as auto-fitted at `width` (pixels) without measuring.
+    fn set_column_autofit_width(&self, py: Python<'_>, col: u16, width: u32) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_column_autofit_width(col, width).map(|_| ())
+        })
+    }
+
+    /// Cached result shown for the formula at (row, col) by viewers that
+    /// don't recalculate (previews, pandas/openpyxl reads). Excel itself
+    /// recalculates on open. Call after write_formula() for that cell.
+    fn set_formula_result(&self, py: Python<'_>, row: u32, col: u16, result: &str) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_formula_result(row, col, result);
+            Ok(())
+        })
+    }
+
+    /// Cached result for every formula that has no explicit one. The
+    /// default is "0".
+    fn set_formula_result_default(&self, py: Python<'_>, result: &str) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_formula_result_default(result);
+            Ok(())
+        })
+    }
+
+    /// Hide the sheet so that Excel's Unhide dialog doesn't list it either
+    /// (only the VBA editor can unhide it).
+    #[pyo3(signature = (enable=true))]
+    fn set_very_hidden(&self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_very_hidden(enable);
+            Ok(())
+        })
+    }
+
+    /// Select the sheet in addition to the active one (grouped sheets).
+    #[pyo3(signature = (enable=true))]
+    fn set_selected(&self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_selected(enable);
+            Ok(())
+        })
+    }
+
+    /// Top-left visible cell of the scrolling pane for freeze panes.
+    fn set_freeze_panes_top_cell(&self, py: Python<'_>, row: u32, col: u16) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_freeze_panes_top_cell(row, col).map(|_| ())
+        })
+    }
+
+    fn set_default_row_height_pixels(&self, py: Python<'_>, height: u32) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_default_row_height_pixels(height);
+            Ok(())
+        })
+    }
+
+    fn set_column_range_width_pixels(
+        &self,
+        py: Python<'_>,
+        first_col: u16,
+        last_col: u16,
+        width: u32,
+    ) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet
+                .set_column_range_width_pixels(first_col, last_col, width)
+                .map(|_| ())
+        })
+    }
+
+    fn set_column_range_hidden(
+        &self,
+        py: Python<'_>,
+        first_col: u16,
+        last_col: u16,
+    ) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet
+                .set_column_range_hidden(first_col, last_col)
+                .map(|_| ())
+        })
+    }
+
+    #[pyo3(signature = (enable=true))]
+    fn set_zoom_to_fit(&self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.set_zoom_to_fit(enable);
+            Ok(())
+        })
+    }
+
+    /// Turn the autofilter's filtering off without removing the dropdowns.
+    fn filter_automatic_off(&self, py: Python<'_>) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.filter_automatic_off();
+            Ok(())
+        })
+    }
+
+    #[pyo3(signature = (enable=true))]
+    fn use_x14_extensions(&self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        self.with_sheet(py, |sheet| {
+            sheet.use_x14_extensions(enable);
             Ok(())
         })
     }
@@ -4269,13 +4707,23 @@ impl Workbook {
     // merge_range() calls are NOT restricted from being called out of
     // order by anything in this binding layer -- doing so on a
     // constant_memory worksheet is the caller's responsibility to avoid.
-    #[pyo3(signature = (name=None, constant_memory=false))]
+    #[pyo3(signature = (name=None, constant_memory=false, low_memory=false))]
     fn add_worksheet(
         slf: Py<Self>,
         py: Python<'_>,
         name: Option<&str>,
         constant_memory: bool,
+        low_memory: bool,
     ) -> PyResult<Py<Worksheet>> {
+        if constant_memory && low_memory {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "constant_memory and low_memory are alternative modes; use only one",
+            ));
+        }
+        // Low-memory worksheets share constant memory's restrictions (rows
+        // written in order, no later edits to flushed rows), so they get
+        // the same row-order guard.
+        let streaming = constant_memory || low_memory;
         let index = {
             let wb_ref = slf.borrow(py);
             let mut wb = wb_ref
@@ -4310,6 +4758,9 @@ impl Workbook {
                 // created here, so an unwritable temp dir is a clean error.
                 wb.add_worksheet_with_constant_memory()
                     .map_err(xlsx_err_to_pyerr)?
+            } else if low_memory {
+                wb.add_worksheet_with_low_memory()
+                    .map_err(xlsx_err_to_pyerr)?
             } else {
                 wb.add_worksheet()
             };
@@ -4326,7 +4777,7 @@ impl Workbook {
             Worksheet {
                 workbook: slf.clone_ref(py),
                 index,
-                constant_memory,
+                constant_memory: streaming,
                 min_allowed_row: Cell::new(0),
             },
         )
@@ -4505,12 +4956,19 @@ impl Workbook {
     // xlsm/xlsm-enabled file) so the output can be saved as .xlsm.
     // add_vba_project_with_signature() (code-signed macros) isn't
     // exposed -- a reasonable line to draw for a Low-priority item.
-    fn add_vba_project(&self, path: &str) -> PyResult<()> {
-        self.inner
+    /// Embed a VBA project (.bin). With `signature`, also embed the
+    /// project's digital signature (.bin) so signed macros stay signed.
+    #[pyo3(signature = (path, signature=None))]
+    fn add_vba_project(&self, path: &str, signature: Option<&str>) -> PyResult<()> {
+        let mut wb = self
+            .inner
             .try_borrow_mut()
-            .map_err(|_| reentrant_workbook_err())?
-            .add_vba_project(path)
-            .map_err(xlsx_err_to_pyerr)?;
+            .map_err(|_| reentrant_workbook_err())?;
+        match signature {
+            Some(sig) => wb.add_vba_project_with_signature(path, sig),
+            None => wb.add_vba_project(path),
+        }
+        .map_err(xlsx_err_to_pyerr)?;
         Ok(())
     }
 
@@ -4612,7 +5070,12 @@ impl Workbook {
         Ok(())
     }
 
-    #[pyo3(signature = (title=None, author=None, subject=None, keywords=None, comments=None))]
+    /// Document properties. `creation_datetime` is a Python datetime/date;
+    /// `custom` maps names to str, int, float, bool or datetime values.
+    #[pyo3(signature = (title=None, author=None, subject=None, keywords=None, comments=None,
+                        manager=None, company=None, category=None, status=None,
+                        hyperlink_base=None, creation_datetime=None, custom=None))]
+    #[allow(clippy::too_many_arguments)]
     fn set_properties(
         &self,
         title: Option<&str>,
@@ -4620,30 +5083,108 @@ impl Workbook {
         subject: Option<&str>,
         keywords: Option<&str>,
         comments: Option<&str>,
+        manager: Option<&str>,
+        company: Option<&str>,
+        category: Option<&str>,
+        status: Option<&str>,
+        hyperlink_base: Option<&str>,
+        creation_datetime: Option<&Bound<'_, PyAny>>,
+        custom: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<()> {
-        let mut wb = self
-            .inner
-            .try_borrow_mut()
-            .map_err(|_| reentrant_workbook_err())?;
         let mut props = rust_xlsxwriter::DocProperties::new();
-        if let Some(t) = title {
-            props = props.set_title(t);
+        if let Some(v) = title {
+            props = props.set_title(v);
         }
-        if let Some(a) = author {
-            props = props.set_author(a);
+        if let Some(v) = author {
+            props = props.set_author(v);
         }
-        if let Some(s) = subject {
-            props = props.set_subject(s);
+        if let Some(v) = subject {
+            props = props.set_subject(v);
         }
-        if let Some(k) = keywords {
-            props = props.set_keywords(k);
+        if let Some(v) = keywords {
+            props = props.set_keywords(v);
         }
-        if let Some(c) = comments {
-            props = props.set_comment(c);
+        if let Some(v) = comments {
+            props = props.set_comment(v);
         }
-        wb.set_properties(&props);
+        if let Some(v) = manager {
+            props = props.set_manager(v);
+        }
+        if let Some(v) = company {
+            props = props.set_company(v);
+        }
+        if let Some(v) = category {
+            props = props.set_category(v);
+        }
+        if let Some(v) = status {
+            props = props.set_status(v);
+        }
+        if let Some(v) = hyperlink_base {
+            props = props.set_hyperlink_base(v);
+        }
+        if let Some(v) = creation_datetime {
+            props = props.set_creation_datetime(&doc_datetime(v)?);
+        }
+        if let Some(d) = custom {
+            for (k, v) in d.iter() {
+                let name: String = k.extract().map_err(|_| {
+                    PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                        "custom property names must be strings",
+                    )
+                })?;
+                if v.is_instance_of::<pyo3::types::PyBool>() {
+                    props = props.set_custom_property(name, v.extract::<bool>()?);
+                } else if v.is_instance_of::<pyo3::types::PyInt>() {
+                    let n: i32 = v.extract().map_err(|_| {
+                        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                            "custom property '{name}': integers must fit in 32 bits; use a float or str"
+                        ))
+                    })?;
+                    props = props.set_custom_property(name, n);
+                } else if v.is_instance_of::<pyo3::types::PyFloat>() {
+                    props = props.set_custom_property(name, v.extract::<f64>()?);
+                } else if v.is_instance_of::<pyo3::types::PyString>() {
+                    props = props.set_custom_property(name, v.extract::<String>()?);
+                } else if v.hasattr("toordinal")? {
+                    props = props.set_custom_property(name, &doc_datetime(&v)?);
+                } else {
+                    return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+                        "custom property '{name}': unsupported type {}; use str, int, float, bool or datetime",
+                        v.get_type().name()?
+                    )));
+                }
+            }
+        }
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?
+            .set_properties(&props);
         Ok(())
     }
+}
+
+fn doc_datetime(value: &Bound<'_, PyAny>) -> PyResult<ExcelDateTime> {
+    // Built from calendar fields: ExcelDateTime::from_serial_datetime()
+    // carries no year/month/day, which the document-property writers need
+    // (a serial-based value was written as "0-00-00T00:00:00Z").
+    if !value.hasattr("toordinal")? {
+        return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+            "expected a datetime.date or datetime.datetime",
+        ));
+    }
+    let year: u16 = value.getattr("year")?.extract()?;
+    let month: u8 = value.getattr("month")?.extract()?;
+    let day: u8 = value.getattr("day")?.extract()?;
+    let date = ExcelDateTime::from_ymd(year, month, day).map_err(xlsx_err_to_pyerr)?;
+    if value.hasattr("hour")? {
+        let hour: u16 = value.getattr("hour")?.extract()?;
+        let minute: u8 = value.getattr("minute")?.extract()?;
+        let second: u8 = value.getattr("second")?.extract()?;
+        return date
+            .and_hms(hour, minute, second)
+            .map_err(xlsx_err_to_pyerr);
+    }
+    Ok(date)
 }
 
 // ============================================
@@ -4781,17 +5322,24 @@ impl Button {
     fn set_alt_text(&mut self, alt_text: &str) {
         self.inner = self.inner.clone().set_alt_text(alt_text);
     }
+
+    fn set_object_movement(&mut self, option: &str) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .set_object_movement(parse_object_movement(option)?);
+        Ok(())
+    }
 }
 
 // -----------------------------------------------------------------------
 // Shape
 // -----------------------------------------------------------------------
-// MVP: only the Textbox shape type upstream supports (no other Excel
-// shape types are implemented in rust_xlsxwriter itself), and only the
-// plain-text/sizing subset of Shape's own API -- not ShapeFormat/
-// ShapeFont/ShapeText (fill, line, font, text direction/rotation) or
-// set_url()/set_text_link(). A reasonable line to draw for a "Low"
-// priority item; formatting can follow in a later pass if requested.
+// Only the Textbox shape type exists upstream (rust_xlsxwriter implements no
+// other Excel shape types). The whole of its API is exposed: text, size,
+// alt text, font (ShapeFont), line/fill (ShapeFormat, including pattern and
+// gradient fills), text alignment/direction (ShapeText), url, text link and
+// object movement.
 
 #[pyclass]
 #[derive(Clone)]
@@ -4823,13 +5371,441 @@ impl Shape {
     fn set_alt_text(&mut self, alt_text: &str) {
         self.inner = self.inner.clone().set_alt_text(alt_text);
     }
+
+    fn set_font(&mut self, font: &ShapeFont) {
+        self.inner = self.inner.clone().set_font(&font.inner);
+    }
+
+    /// Line and fill of the textbox (see ShapeFormat).
+    fn set_format(&mut self, format: &ShapeFormat) {
+        self.inner = self.inner.clone().set_format(&format.inner);
+    }
+
+    /// Text alignment and direction inside the textbox.
+    fn set_text_options(&mut self, text_options: &ShapeText) {
+        self.inner = self.inner.clone().set_text_options(&text_options.inner);
+    }
+
+    /// Make the textbox a hyperlink (URL, `internal:Sheet1!A1`, `external:`).
+    fn set_url(&mut self, url: &str) -> PyResult<()> {
+        self.inner = self.inner.clone().set_url(url).map_err(xlsx_err_to_pyerr)?;
+        Ok(())
+    }
+
+    /// Link the textbox text to a cell, e.g. "=Sheet1!$A$1".
+    fn set_text_link(&mut self, cell: &str) {
+        self.inner = self.inner.clone().set_text_link(cell);
+    }
+
+    /// move_and_size_with_cells, move_but_dont_size_with_cells,
+    /// dont_move_or_size_with_cells or move_and_size_with_cells_after.
+    fn set_object_movement(&mut self, option: &str) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .set_object_movement(parse_object_movement(option)?);
+        Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------
+// Shape (textbox) styling: ShapeFont, ShapeText, ShapeFormat, gradients
+// -----------------------------------------------------------------------
+
+fn parse_shape_dash(name: &str) -> PyResult<rust_xlsxwriter::ShapeLineDashType> {
+    use rust_xlsxwriter::ShapeLineDashType as E;
+    match name.to_ascii_lowercase().as_str() {
+        "solid" => Ok(E::Solid),
+        "round_dot" => Ok(E::RoundDot),
+        "square_dot" => Ok(E::SquareDot),
+        "dash" => Ok(E::Dash),
+        "dash_dot" => Ok(E::DashDot),
+        "long_dash" => Ok(E::LongDash),
+        "long_dash_dot" => Ok(E::LongDashDot),
+        "long_dash_dot_dot" => Ok(E::LongDashDotDot),
+        other => Err(cf_type_err("shape line dash type", other, "solid, round_dot, square_dot, dash, dash_dot, long_dash, long_dash_dot, long_dash_dot_dot")),
+    }
+}
+fn parse_shape_pattern(name: &str) -> PyResult<rust_xlsxwriter::ShapePatternFillType> {
+    use rust_xlsxwriter::ShapePatternFillType as E;
+    match name.to_ascii_lowercase().as_str() {
+        "dotted5_percent" => Ok(E::Dotted5Percent),
+        "dotted10_percent" => Ok(E::Dotted10Percent),
+        "dotted20_percent" => Ok(E::Dotted20Percent),
+        "dotted25_percent" => Ok(E::Dotted25Percent),
+        "dotted30_percent" => Ok(E::Dotted30Percent),
+        "dotted40_percent" => Ok(E::Dotted40Percent),
+        "dotted50_percent" => Ok(E::Dotted50Percent),
+        "dotted60_percent" => Ok(E::Dotted60Percent),
+        "dotted70_percent" => Ok(E::Dotted70Percent),
+        "dotted75_percent" => Ok(E::Dotted75Percent),
+        "dotted80_percent" => Ok(E::Dotted80Percent),
+        "dotted90_percent" => Ok(E::Dotted90Percent),
+        "diagonal_stripes_light_downwards" => Ok(E::DiagonalStripesLightDownwards),
+        "diagonal_stripes_light_upwards" => Ok(E::DiagonalStripesLightUpwards),
+        "diagonal_stripes_dark_downwards" => Ok(E::DiagonalStripesDarkDownwards),
+        "diagonal_stripes_dark_upwards" => Ok(E::DiagonalStripesDarkUpwards),
+        "diagonal_stripes_wide_downwards" => Ok(E::DiagonalStripesWideDownwards),
+        "diagonal_stripes_wide_upwards" => Ok(E::DiagonalStripesWideUpwards),
+        "vertical_stripes_light" => Ok(E::VerticalStripesLight),
+        "horizontal_stripes_light" => Ok(E::HorizontalStripesLight),
+        "vertical_stripes_narrow" => Ok(E::VerticalStripesNarrow),
+        "horizontal_stripes_narrow" => Ok(E::HorizontalStripesNarrow),
+        "vertical_stripes_dark" => Ok(E::VerticalStripesDark),
+        "horizontal_stripes_dark" => Ok(E::HorizontalStripesDark),
+        "stripes_backslashes" => Ok(E::StripesBackslashes),
+        "stripes_forward_slashes" => Ok(E::StripesForwardSlashes),
+        "horizontal_stripes_alternating" => Ok(E::HorizontalStripesAlternating),
+        "vertical_stripes_alternating" => Ok(E::VerticalStripesAlternating),
+        "small_confetti" => Ok(E::SmallConfetti),
+        "large_confetti" => Ok(E::LargeConfetti),
+        "zigzag" => Ok(E::Zigzag),
+        "wave" => Ok(E::Wave),
+        "diagonal_brick" => Ok(E::DiagonalBrick),
+        "horizontal_brick" => Ok(E::HorizontalBrick),
+        "weave" => Ok(E::Weave),
+        "plaid" => Ok(E::Plaid),
+        "divot" => Ok(E::Divot),
+        "dotted_grid" => Ok(E::DottedGrid),
+        "dotted_diamond" => Ok(E::DottedDiamond),
+        "shingle" => Ok(E::Shingle),
+        "trellis" => Ok(E::Trellis),
+        "sphere" => Ok(E::Sphere),
+        "small_grid" => Ok(E::SmallGrid),
+        "large_grid" => Ok(E::LargeGrid),
+        "small_checkerboard" => Ok(E::SmallCheckerboard),
+        "large_checkerboard" => Ok(E::LargeCheckerboard),
+        "outlined_diamond_grid" => Ok(E::OutlinedDiamondGrid),
+        "solid_diamond_grid" => Ok(E::SolidDiamondGrid),
+        other => Err(cf_type_err("shape pattern fill type", other, "dotted5_percent, dotted10_percent, dotted20_percent, dotted25_percent, dotted30_percent, dotted40_percent, dotted50_percent, dotted60_percent, dotted70_percent, dotted75_percent, dotted80_percent, dotted90_percent, diagonal_stripes_light_downwards, diagonal_stripes_light_upwards, diagonal_stripes_dark_downwards, diagonal_stripes_dark_upwards, diagonal_stripes_wide_downwards, diagonal_stripes_wide_upwards, vertical_stripes_light, horizontal_stripes_light, vertical_stripes_narrow, horizontal_stripes_narrow, vertical_stripes_dark, horizontal_stripes_dark, stripes_backslashes, stripes_forward_slashes, horizontal_stripes_alternating, vertical_stripes_alternating, small_confetti, large_confetti, zigzag, wave, diagonal_brick, horizontal_brick, weave, plaid, divot, dotted_grid, dotted_diamond, shingle, trellis, sphere, small_grid, large_grid, small_checkerboard, large_checkerboard, outlined_diamond_grid, solid_diamond_grid")),
+    }
+}
+fn parse_shape_halign(name: &str) -> PyResult<rust_xlsxwriter::ShapeTextHorizontalAlignment> {
+    use rust_xlsxwriter::ShapeTextHorizontalAlignment as E;
+    match name.to_ascii_lowercase().as_str() {
+        "default" => Ok(E::Default),
+        "left" => Ok(E::Left),
+        "center" => Ok(E::Center),
+        "right" => Ok(E::Right),
+        other => Err(cf_type_err(
+            "shape text horizontal alignment",
+            other,
+            "default, left, center, right",
+        )),
+    }
+}
+fn parse_shape_valign(name: &str) -> PyResult<rust_xlsxwriter::ShapeTextVerticalAlignment> {
+    use rust_xlsxwriter::ShapeTextVerticalAlignment as E;
+    match name.to_ascii_lowercase().as_str() {
+        "top" => Ok(E::Top),
+        "middle" => Ok(E::Middle),
+        "bottom" => Ok(E::Bottom),
+        "top_centered" => Ok(E::TopCentered),
+        "middle_centered" => Ok(E::MiddleCentered),
+        "bottom_centered" => Ok(E::BottomCentered),
+        other => Err(cf_type_err(
+            "shape text vertical alignment",
+            other,
+            "top, middle, bottom, top_centered, middle_centered, bottom_centered",
+        )),
+    }
+}
+fn parse_shape_direction(name: &str) -> PyResult<rust_xlsxwriter::ShapeTextDirection> {
+    use rust_xlsxwriter::ShapeTextDirection as E;
+    match name.to_ascii_lowercase().as_str() {
+        "horizontal" => Ok(E::Horizontal),
+        "rotate270" => Ok(E::Rotate270),
+        "rotate90" => Ok(E::Rotate90),
+        "rotate90_east_asian" => Ok(E::Rotate90EastAsian),
+        "stacked" => Ok(E::Stacked),
+        other => Err(cf_type_err(
+            "shape text direction",
+            other,
+            "horizontal, rotate270, rotate90, rotate90_east_asian, stacked",
+        )),
+    }
+}
+fn parse_shape_gradient_type(name: &str) -> PyResult<rust_xlsxwriter::ShapeGradientFillType> {
+    use rust_xlsxwriter::ShapeGradientFillType as E;
+    match name.to_ascii_lowercase().as_str() {
+        "linear" => Ok(E::Linear),
+        "radial" => Ok(E::Radial),
+        "rectangular" => Ok(E::Rectangular),
+        "path" => Ok(E::Path),
+        other => Err(cf_type_err(
+            "shape gradient fill type",
+            other,
+            "linear, radial, rectangular, path",
+        )),
+    }
+}
+
+#[pyclass]
+#[derive(Clone)]
+struct ShapeFont {
+    inner: rust_xlsxwriter::ShapeFont,
+}
+
+#[pymethods]
+impl ShapeFont {
+    #[new]
+    fn py_new() -> Self {
+        ShapeFont {
+            inner: rust_xlsxwriter::ShapeFont::new(),
+        }
+    }
+    fn set_bold(&mut self) {
+        self.inner = self.inner.clone().set_bold();
+    }
+    fn unset_bold(&mut self) {
+        self.inner = self.inner.clone().unset_bold();
+    }
+    fn set_italic(&mut self) {
+        self.inner = self.inner.clone().set_italic();
+    }
+    fn set_underline(&mut self) {
+        self.inner = self.inner.clone().set_underline();
+    }
+    fn set_strikethrough(&mut self) {
+        self.inner = self.inner.clone().set_strikethrough();
+    }
+    fn set_color(&mut self, color: &str) -> PyResult<()> {
+        self.inner = self.inner.clone().set_color(parse_color(color)?);
+        Ok(())
+    }
+    fn set_name(&mut self, name: &str) {
+        self.inner = self.inner.clone().set_name(name);
+    }
+    fn set_size(&mut self, size: f64) {
+        self.inner = self.inner.clone().set_size(size);
+    }
+    fn set_right_to_left(&mut self, enable: bool) {
+        self.inner = self.inner.clone().set_right_to_left(enable);
+    }
+    fn set_pitch_family(&mut self, family: u8) {
+        self.inner = self.inner.clone().set_pitch_family(family);
+    }
+    fn set_character_set(&mut self, character_set: u8) {
+        self.inner = self.inner.clone().set_character_set(character_set);
+    }
+}
+
+#[pyclass]
+#[derive(Clone)]
+struct ShapeText {
+    inner: rust_xlsxwriter::ShapeText,
+}
+
+#[pymethods]
+impl ShapeText {
+    #[new]
+    fn py_new() -> Self {
+        ShapeText {
+            inner: rust_xlsxwriter::ShapeText::new(),
+        }
+    }
+    /// default, left, center or right.
+    fn set_horizontal_alignment(&mut self, alignment: &str) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .set_horizontal_alignment(parse_shape_halign(alignment)?);
+        Ok(())
+    }
+    /// top, middle, bottom, top_centered, middle_centered or bottom_centered.
+    fn set_vertical_alignment(&mut self, alignment: &str) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .set_vertical_alignment(parse_shape_valign(alignment)?);
+        Ok(())
+    }
+    /// horizontal, rotate270, rotate90, rotate90_east_asian or stacked.
+    fn set_direction(&mut self, direction: &str) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .set_direction(parse_shape_direction(direction)?);
+        Ok(())
+    }
+}
+
+#[pyclass]
+#[derive(Clone)]
+struct ShapeGradientStop {
+    inner: rust_xlsxwriter::ShapeGradientStop,
+}
+
+#[pymethods]
+impl ShapeGradientStop {
+    /// position is 0-100 (percent along the gradient).
+    #[new]
+    fn py_new(color: &str, position: u8) -> PyResult<Self> {
+        Ok(ShapeGradientStop {
+            inner: rust_xlsxwriter::ShapeGradientStop::new(parse_color(color)?, position),
+        })
+    }
+}
+
+#[pyclass]
+#[derive(Clone)]
+struct ShapeGradientFill {
+    inner: rust_xlsxwriter::ShapeGradientFill,
+}
+
+#[pymethods]
+impl ShapeGradientFill {
+    #[new]
+    fn py_new() -> Self {
+        ShapeGradientFill {
+            inner: rust_xlsxwriter::ShapeGradientFill::new(),
+        }
+    }
+    /// Between 2 and 10 stops (upstream ignores other counts).
+    fn set_gradient_stops(
+        &mut self,
+        py: Python<'_>,
+        stops: Vec<Py<ShapeGradientStop>>,
+    ) -> PyResult<()> {
+        if !(2..=10).contains(&stops.len()) {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "a gradient needs 2 to 10 stops, got {}",
+                stops.len()
+            )));
+        }
+        let owned: Vec<_> = stops.iter().map(|s| s.borrow(py).inner.clone()).collect();
+        self.inner = self.inner.clone().set_gradient_stops(&owned);
+        Ok(())
+    }
+    /// linear (default), radial, rectangular or path.
+    fn set_type(&mut self, gradient_type: &str) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .set_type(parse_shape_gradient_type(gradient_type)?);
+        Ok(())
+    }
+    /// Degrees, 0-359; only meaningful for the linear type.
+    fn set_angle(&mut self, angle: u16) -> PyResult<()> {
+        if angle > 359 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "gradient angle {angle} outside range: 0 <= angle <= 359"
+            )));
+        }
+        self.inner = self.inner.clone().set_angle(angle);
+        Ok(())
+    }
+}
+
+#[pyclass]
+#[derive(Clone)]
+struct ShapeFormat {
+    inner: rust_xlsxwriter::ShapeFormat,
+    line: rust_xlsxwriter::ShapeLine,
+    solid: rust_xlsxwriter::ShapeSolidFill,
+}
+
+impl ShapeFormat {
+    fn apply_line(&mut self) {
+        self.inner = self.inner.clone().set_line(&self.line);
+    }
+    fn apply_solid(&mut self) {
+        self.inner = self.inner.clone().set_solid_fill(&self.solid);
+    }
+}
+
+#[pymethods]
+impl ShapeFormat {
+    #[new]
+    fn py_new() -> Self {
+        ShapeFormat {
+            inner: rust_xlsxwriter::ShapeFormat::new(),
+            line: rust_xlsxwriter::ShapeLine::new(),
+            solid: rust_xlsxwriter::ShapeSolidFill::new(),
+        }
+    }
+    fn set_line_color(&mut self, color: &str) -> PyResult<()> {
+        self.line = self.line.clone().set_color(parse_color(color)?);
+        self.apply_line();
+        Ok(())
+    }
+    fn set_line_width(&mut self, width: f64) {
+        self.line = self.line.clone().set_width(width);
+        self.apply_line();
+    }
+    /// solid, round_dot, square_dot, dash, dash_dot, long_dash,
+    /// long_dash_dot or long_dash_dot_dot.
+    fn set_line_dash_type(&mut self, dash_type: &str) -> PyResult<()> {
+        self.line = self
+            .line
+            .clone()
+            .set_dash_type(parse_shape_dash(dash_type)?);
+        self.apply_line();
+        Ok(())
+    }
+    /// 0-100 percent.
+    fn set_line_transparency(&mut self, transparency: u8) -> PyResult<()> {
+        if transparency > 100 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "transparency {transparency} outside range: 0 <= transparency <= 100"
+            )));
+        }
+        self.line = self.line.clone().set_transparency(transparency);
+        self.apply_line();
+        Ok(())
+    }
+    #[pyo3(signature = (enable=true))]
+    fn set_line_hidden(&mut self, enable: bool) {
+        self.line = self.line.clone().set_hidden(enable);
+        self.apply_line();
+    }
+    fn set_no_line(&mut self) {
+        self.inner = self.inner.clone().set_no_line();
+    }
+    fn set_solid_fill_color(&mut self, color: &str) -> PyResult<()> {
+        self.solid = self.solid.clone().set_color(parse_color(color)?);
+        self.apply_solid();
+        Ok(())
+    }
+    /// 0-100 percent.
+    fn set_solid_fill_transparency(&mut self, transparency: u8) -> PyResult<()> {
+        if transparency > 100 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "transparency {transparency} outside range: 0 <= transparency <= 100"
+            )));
+        }
+        self.solid = self.solid.clone().set_transparency(transparency);
+        self.apply_solid();
+        Ok(())
+    }
+    fn set_no_fill(&mut self) {
+        self.inner = self.inner.clone().set_no_fill();
+    }
+    /// pattern is one of the 48 Excel patterns, e.g. "dotted5_percent",
+    /// "small_grid", "wave", "diagonal_stripes_light_downwards".
+    fn set_pattern_fill(
+        &mut self,
+        pattern: &str,
+        foreground: &str,
+        background: &str,
+    ) -> PyResult<()> {
+        let fill = rust_xlsxwriter::ShapePatternFill::new()
+            .set_pattern(parse_shape_pattern(pattern)?)
+            .set_foreground_color(parse_color(foreground)?)
+            .set_background_color(parse_color(background)?);
+        self.inner = self.inner.clone().set_pattern_fill(&fill);
+        Ok(())
+    }
+    fn set_gradient_fill(&mut self, fill: &ShapeGradientFill) {
+        self.inner = self.inner.clone().set_gradient_fill(&fill.inner);
+    }
 }
 
 // -----------------------------------------------------------------------
 // Note
 // -----------------------------------------------------------------------
-// MVP: the common text/author/sizing/visibility/basic-styling subset --
-// not set_format() (a full Format override) or set_object_movement().
+// The full Note API: text, author (and its prefix), sizing, visibility,
+// font, background colour, a cell Format and object movement.
 
 #[pyclass]
 #[derive(Clone)]
@@ -4878,6 +5854,33 @@ impl Note {
 
     fn set_font_name(&mut self, font_name: &str) {
         self.inner = self.inner.clone().set_font_name(font_name);
+    }
+
+    fn set_font_family(&mut self, font_family: u8) {
+        self.inner = self.inner.clone().set_font_family(font_family);
+    }
+
+    /// Prefix the note text with "Author:" (the default is on).
+    fn add_author_prefix(&mut self, enable: bool) {
+        self.inner = self.inner.clone().add_author_prefix(enable);
+    }
+
+    /// Replace the note's text.
+    fn reset_text(&mut self, text: &str) {
+        self.inner.reset_text(text);
+    }
+
+    /// Cell-style formatting of the note box (see Format).
+    fn set_format(&mut self, format: &Format) {
+        self.inner = self.inner.clone().set_format(&format.inner);
+    }
+
+    fn set_object_movement(&mut self, option: &str) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .set_object_movement(parse_object_movement(option)?);
+        Ok(())
     }
 
     fn set_font_size(&mut self, font_size: f64) {
@@ -5244,6 +6247,44 @@ impl DataValidation {
     /// the list itself isn't embedded in the rule.
     fn allow_list_formula(&mut self, formula: &str) -> PyResult<()> {
         self.inner = self.inner.clone().allow_list_formula(formula.into());
+        Ok(())
+    }
+
+    /// Same 8 comparison types, but formula/formula2 are cell references
+    /// or formulas (e.g. "=$B$1") instead of literal numbers.
+    #[pyo3(signature = (rule_type, formula, formula2=None))]
+    fn allow_whole_number_formula(
+        &mut self,
+        rule_type: &str,
+        formula: &str,
+        formula2: Option<&str>,
+    ) -> PyResult<()> {
+        let rule = parse_dv_rule_formula(rule_type, formula.into(), formula2.map(Into::into))?;
+        self.inner = self.inner.clone().allow_whole_number_formula(rule);
+        Ok(())
+    }
+
+    #[pyo3(signature = (rule_type, formula, formula2=None))]
+    fn allow_decimal_number_formula(
+        &mut self,
+        rule_type: &str,
+        formula: &str,
+        formula2: Option<&str>,
+    ) -> PyResult<()> {
+        let rule = parse_dv_rule_formula(rule_type, formula.into(), formula2.map(Into::into))?;
+        self.inner = self.inner.clone().allow_decimal_number_formula(rule);
+        Ok(())
+    }
+
+    #[pyo3(signature = (rule_type, formula, formula2=None))]
+    fn allow_text_length_formula(
+        &mut self,
+        rule_type: &str,
+        formula: &str,
+        formula2: Option<&str>,
+    ) -> PyResult<()> {
+        let rule = parse_dv_rule_formula(rule_type, formula.into(), formula2.map(Into::into))?;
+        self.inner = self.inner.clone().allow_text_length_formula(rule);
         Ok(())
     }
 
@@ -7654,6 +8695,310 @@ impl Chart {
         self.inner.plot_area().set_format(&mut fmt);
     }
 
+    // ---- axis methods added to reach parity across all four axes ----
+
+    fn set_y_axis_date_axis(&mut self, enable: bool) {
+        self.inner.y_axis().set_date_axis(enable);
+    }
+
+    fn set_y2_axis_date_axis(&mut self, enable: bool) {
+        self.inner.y2_axis().set_date_axis(enable);
+    }
+
+    fn set_y_axis_text_axis(&mut self, enable: bool) {
+        self.inner.y_axis().set_text_axis(enable);
+    }
+
+    fn set_y2_axis_text_axis(&mut self, enable: bool) {
+        self.inner.y2_axis().set_text_axis(enable);
+    }
+
+    /// Same flag as set_x_axis_text_axis(), passed straight to upstream:
+    /// on a category axis `<c:auto>` is written when this is OFF; on a date
+    /// axis it is written when this is ON.
+    fn set_x_axis_automatic_axis(&mut self, enable: bool) {
+        self.inner.x_axis().set_automatic_axis(enable);
+    }
+
+    fn set_x_axis_label_layout(&mut self, layout: &ChartLayout) {
+        self.inner.x_axis().set_label_layout(&layout.inner);
+    }
+
+    /// Gridline styling. Build the line with ChartFormat.set_line_color(),
+    /// set_line_width(), set_line_dash_type(); only its line part is used.
+    fn set_x_axis_major_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.x_axis().set_major_gridlines_line(&format.line);
+    }
+
+    fn set_x_axis_minor_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.x_axis().set_minor_gridlines_line(&format.line);
+    }
+
+    fn set_x_axis_minor_unit_date_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_date_unit_type(unit_type)?;
+        self.inner.x_axis().set_minor_unit_date_type(parsed);
+        Ok(())
+    }
+
+    /// Same flag as set_y_axis_text_axis(), passed straight to upstream:
+    /// on a category axis `<c:auto>` is written when this is OFF; on a date
+    /// axis it is written when this is ON.
+    fn set_y_axis_automatic_axis(&mut self, enable: bool) {
+        self.inner.y_axis().set_automatic_axis(enable);
+    }
+
+    fn set_y_axis_label_layout(&mut self, layout: &ChartLayout) {
+        self.inner.y_axis().set_label_layout(&layout.inner);
+    }
+
+    /// Gridline styling. Build the line with ChartFormat.set_line_color(),
+    /// set_line_width(), set_line_dash_type(); only its line part is used.
+    fn set_y_axis_major_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.y_axis().set_major_gridlines_line(&format.line);
+    }
+
+    fn set_y_axis_minor_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.y_axis().set_minor_gridlines_line(&format.line);
+    }
+
+    fn set_y_axis_minor_unit_date_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_date_unit_type(unit_type)?;
+        self.inner.y_axis().set_minor_unit_date_type(parsed);
+        Ok(())
+    }
+
+    /// Same flag as set_x2_axis_text_axis(), passed straight to upstream:
+    /// on a category axis `<c:auto>` is written when this is OFF; on a date
+    /// axis it is written when this is ON.
+    fn set_x2_axis_automatic_axis(&mut self, enable: bool) {
+        self.inner.x2_axis().set_automatic_axis(enable);
+    }
+
+    fn set_x2_axis_label_layout(&mut self, layout: &ChartLayout) {
+        self.inner.x2_axis().set_label_layout(&layout.inner);
+    }
+
+    /// Gridline styling. Build the line with ChartFormat.set_line_color(),
+    /// set_line_width(), set_line_dash_type(); only its line part is used.
+    fn set_x2_axis_major_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.x2_axis().set_major_gridlines_line(&format.line);
+    }
+
+    fn set_x2_axis_minor_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.x2_axis().set_minor_gridlines_line(&format.line);
+    }
+
+    fn set_x2_axis_minor_unit_date_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_date_unit_type(unit_type)?;
+        self.inner.x2_axis().set_minor_unit_date_type(parsed);
+        Ok(())
+    }
+
+    /// Same flag as set_y2_axis_text_axis(), passed straight to upstream:
+    /// on a category axis `<c:auto>` is written when this is OFF; on a date
+    /// axis it is written when this is ON.
+    fn set_y2_axis_automatic_axis(&mut self, enable: bool) {
+        self.inner.y2_axis().set_automatic_axis(enable);
+    }
+
+    fn set_y2_axis_label_layout(&mut self, layout: &ChartLayout) {
+        self.inner.y2_axis().set_label_layout(&layout.inner);
+    }
+
+    /// Gridline styling. Build the line with ChartFormat.set_line_color(),
+    /// set_line_width(), set_line_dash_type(); only its line part is used.
+    fn set_y2_axis_major_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.y2_axis().set_major_gridlines_line(&format.line);
+    }
+
+    fn set_y2_axis_minor_gridlines_line(&mut self, format: &ChartFormat) {
+        self.inner.y2_axis().set_minor_gridlines_line(&format.line);
+    }
+
+    fn set_y2_axis_minor_unit_date_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_date_unit_type(unit_type)?;
+        self.inner.y2_axis().set_minor_unit_date_type(parsed);
+        Ok(())
+    }
+
+    // value is "automatic", "min", "max", an int (category-index
+    // crossing point), or a float (axis-value crossing point).
+    // value is "automatic", "min", "max", an int (category-index
+    // crossing point), or a float (axis-value crossing point). Note:
+    // upstream's own OOXML serialization renders "where does the OTHER
+    // axis cross this one" -- e.g. set_x2_axis_crossing() ends up
+    // controlling the value axis's <c:crosses> element, not the category
+    // axis's. Purely an upstream/OOXML quirk in which axis's struct
+    // holds the field; this binding just passes the call through.
+    fn set_x2_axis_crossing(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let parsed = parse_axis_crossing(value)?;
+        self.inner.x2_axis().set_crossing(parsed);
+        Ok(())
+    }
+
+    // value is "automatic", "min", "max", an int (category-index
+    // crossing point), or a float (axis-value crossing point).
+    // value is "automatic", "min", "max", an int (category-index
+    // crossing point), or a float (axis-value crossing point). Note:
+    // upstream's own OOXML serialization renders "where does the OTHER
+    // axis cross this one" -- e.g. set_y2_axis_crossing() ends up
+    // controlling the value axis's <c:crosses> element, not the category
+    // axis's. Purely an upstream/OOXML quirk in which axis's struct
+    // holds the field; this binding just passes the call through.
+    fn set_y2_axis_crossing(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let parsed = parse_axis_crossing(value)?;
+        self.inner.y2_axis().set_crossing(parsed);
+        Ok(())
+    }
+
+    fn set_x2_axis_display_unit_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_display_unit_type(unit_type)?;
+        self.inner.x2_axis().set_display_unit_type(parsed);
+        Ok(())
+    }
+
+    fn set_y2_axis_display_unit_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_display_unit_type(unit_type)?;
+        self.inner.y2_axis().set_display_unit_type(parsed);
+        Ok(())
+    }
+
+    fn set_x2_axis_display_units_visible(&mut self, enable: bool) {
+        self.inner.x2_axis().set_display_units_visible(enable);
+    }
+
+    fn set_y2_axis_display_units_visible(&mut self, enable: bool) {
+        self.inner.y2_axis().set_display_units_visible(enable);
+    }
+
+    fn set_x2_axis_label_alignment(&mut self, alignment: &str) -> PyResult<()> {
+        let parsed = parse_axis_label_alignment(alignment)?;
+        self.inner.x2_axis().set_label_alignment(parsed);
+        Ok(())
+    }
+
+    fn set_y2_axis_label_alignment(&mut self, alignment: &str) -> PyResult<()> {
+        let parsed = parse_axis_label_alignment(alignment)?;
+        self.inner.y2_axis().set_label_alignment(parsed);
+        Ok(())
+    }
+
+    fn set_x2_axis_label_interval(&mut self, interval: u16) {
+        self.inner.x2_axis().set_label_interval(interval);
+    }
+
+    fn set_y2_axis_label_interval(&mut self, interval: u16) {
+        self.inner.y2_axis().set_label_interval(interval);
+    }
+
+    fn set_x2_axis_label_position(&mut self, position: &str) -> PyResult<()> {
+        let parsed = parse_axis_label_position(position)?;
+        self.inner.x2_axis().set_label_position(parsed);
+        Ok(())
+    }
+
+    fn set_y2_axis_label_position(&mut self, position: &str) -> PyResult<()> {
+        let parsed = parse_axis_label_position(position)?;
+        self.inner.y2_axis().set_label_position(parsed);
+        Ok(())
+    }
+
+    fn set_x2_axis_major_tick_type(&mut self, tick_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_tick_type(tick_type)?;
+        self.inner.x2_axis().set_major_tick_type(parsed);
+        Ok(())
+    }
+
+    fn set_y2_axis_major_tick_type(&mut self, tick_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_tick_type(tick_type)?;
+        self.inner.y2_axis().set_major_tick_type(parsed);
+        Ok(())
+    }
+
+    fn set_x2_axis_major_unit_date_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_date_unit_type(unit_type)?;
+        self.inner.x2_axis().set_major_unit_date_type(parsed);
+        Ok(())
+    }
+
+    fn set_y2_axis_major_unit_date_type(&mut self, unit_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_date_unit_type(unit_type)?;
+        self.inner.y2_axis().set_major_unit_date_type(parsed);
+        Ok(())
+    }
+
+    fn set_x2_axis_max_date(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let dt = extract_excel_date(value)?;
+        self.inner.x2_axis().set_max_date(dt);
+        Ok(())
+    }
+
+    fn set_y2_axis_max_date(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let dt = extract_excel_date(value)?;
+        self.inner.y2_axis().set_max_date(dt);
+        Ok(())
+    }
+
+    // value is a Python date/datetime object (only year/month/day read),
+    // reusing the same extraction as DataValidation.allow_date().
+    fn set_x2_axis_min_date(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let dt = extract_excel_date(value)?;
+        self.inner.x2_axis().set_min_date(dt);
+        Ok(())
+    }
+
+    // value is a Python date/datetime object (only year/month/day read),
+    // reusing the same extraction as DataValidation.allow_date().
+    fn set_y2_axis_min_date(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let dt = extract_excel_date(value)?;
+        self.inner.y2_axis().set_min_date(dt);
+        Ok(())
+    }
+
+    fn set_x2_axis_minor_tick_type(&mut self, tick_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_tick_type(tick_type)?;
+        self.inner.x2_axis().set_minor_tick_type(parsed);
+        Ok(())
+    }
+
+    fn set_y2_axis_minor_tick_type(&mut self, tick_type: &str) -> PyResult<()> {
+        let parsed = parse_axis_tick_type(tick_type)?;
+        self.inner.y2_axis().set_minor_tick_type(parsed);
+        Ok(())
+    }
+
+    // Same "OOXML puts it on the other axis" quirk as crossing above:
+    // this renders inside the value axis's <c:crossBetween>, not the
+    // category axis's, even though the field lives on x_axis here.
+    fn set_x2_axis_position_between_ticks(&mut self, enable: bool) {
+        self.inner.x2_axis().set_position_between_ticks(enable);
+    }
+
+    // Same "OOXML puts it on the other axis" quirk as crossing above:
+    // this renders inside the value axis's <c:crossBetween>, not the
+    // category axis's, even though the field lives on x_axis here.
+    fn set_y2_axis_position_between_ticks(&mut self, enable: bool) {
+        self.inner.y2_axis().set_position_between_ticks(enable);
+    }
+
+    fn set_x2_axis_tick_interval(&mut self, interval: u16) {
+        self.inner.x2_axis().set_tick_interval(interval);
+    }
+
+    fn set_y2_axis_tick_interval(&mut self, interval: u16) {
+        self.inner.y2_axis().set_tick_interval(interval);
+    }
+
+    /// Axis ids for the primary / secondary axes; only needed to reproduce a
+    /// specific Excel file byte for byte.
+    fn set_axis_ids(&mut self, axis_id1: u32, axis_id2: u32) {
+        self.inner.set_axis_ids(axis_id1, axis_id2);
+    }
+
+    fn set_axis2_ids(&mut self, axis_id1: u32, axis_id2: u32) {
+        self.inner.set_axis2_ids(axis_id1, axis_id2);
+    }
+
     fn set_plot_area_layout(&mut self, layout: &ChartLayout) {
         self.inner.plot_area().set_layout(&layout.inner);
     }
@@ -7950,8 +9295,8 @@ impl Chart {
 // the same way axes were flattened onto Chart. Their state is kept in the
 // pyclass and re-applied on every setter, so calls compose.
 //
-// Pattern and gradient fills are not exposed yet; they are logged for the
-// parity audit.
+// Pattern and gradient fills are ChartFormat.set_pattern_fill() /
+// set_gradient_fill() (ChartPatternFill, ChartGradientFill below).
 //
 // Note IntoChartFormat never needs importing here even though it isn't
 // re-exported from the crate root: it appears only as a bound on a
@@ -8852,6 +10197,12 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Worksheet>()?;
     m.add_class::<Format>()?;
     m.add_class::<Table>()?;
+    m.add_class::<Image>()?;
+    m.add_class::<ShapeFont>()?;
+    m.add_class::<ShapeText>()?;
+    m.add_class::<ShapeFormat>()?;
+    m.add_class::<ShapeGradientFill>()?;
+    m.add_class::<ShapeGradientStop>()?;
     m.add_class::<PivotTable>()?;
     m.add_class::<PivotTableValueField>()?;
     m.add_class::<TableColumn>()?;

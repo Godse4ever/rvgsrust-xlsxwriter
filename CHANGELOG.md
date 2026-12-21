@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0]
+
+Closes every remaining gap against rust_xlsxwriter 0.106.0, and corrects documentation that had gone stale. After this release the whole user-facing API of the crate is exposed (see MISSING.md for how upstream names map to Python).
+
+### Added
+- **Chart axes:** `set_x2_axis_*` and `set_y2_axis_*` now have the same methods as the x/y axes (they lacked 13), `set_y_axis_date_axis` / `set_y_axis_text_axis` and the y2 equivalents, and all four axes gain `set_*_axis_major_gridlines_line()` / `minor_gridlines_line()` (style gridlines with a `ChartFormat`), `automatic_axis`, `label_layout` and `minor_unit_date_type`. `Chart.set_axis_ids()` / `set_axis2_ids()`.
+- **`Image` class** (`Image(path)`, `Image.from_bytes(data)`) with `set_width/height`, `set_scale_width/height`, `set_scale_to_size`, `set_alt_text`, `set_decorative`, `set_url`, `set_object_movement`, and the file's `width()/height()/width_dpi()/height_dpi()`. Every image method (`insert_image`, `insert_image_with_offset`, `embed_image`, `embed_image_with_format`, `insert_image_fit_to_cell*`, background image) accepts a path or an `Image`.
+- **Textbox styling:** `ShapeFont`, `ShapeFormat` (line, solid/pattern/gradient fill), `ShapeText` (alignment, direction), `ShapeGradientFill`, `ShapeGradientStop`, plus `Shape.set_font/set_format/set_text_options/set_url/set_text_link/set_object_movement`. `Note.set_format/set_object_movement/add_author_prefix/set_font_family/reset_text`; `Button.set_object_movement`.
+- **Formulas:** `write_array_formula`, `write_dynamic_array_formula`, `write_dynamic_formula` (each with an optional `format`), and cached results via `set_formula_result()` / `set_formula_result_default()` so non-recalculating viewers show a value instead of 0.
+- **Document properties:** `set_properties()` now takes all twelve (`manager`, `company`, `category`, `status`, `hyperlink_base`, `creation_datetime`) and `custom={...}` properties.
+- **Worksheet:** `autofit(max_width=)`, `set_very_hidden()`, `set_hidden()`, `set_selected()`, `set_freeze_panes_top_cell()`, `set_default_row_height_pixels()`, `set_column_range_width_pixels()`, `set_column_range_hidden()`, `set_column_autofit_width()`, `set_zoom_to_fit()`, `filter_automatic_off()`, `use_x14_extensions()`, `set_default_format()`, `write_columns()`.
+- `Workbook.add_worksheet(low_memory=True)`; `add_vba_project(path, signature=)`; `DataValidation.allow_whole_number_formula/decimal_number_formula/text_length_formula`; `Format.set_num_format_index()` and `set_font_scheme()`.
+
+### Fixed
+- A date or datetime written with a `Format` that sets no number format (say, only bold) showed as a bare serial number such as `45293`; the default date format is now applied underneath. A format that sets its own number format is untouched.
+- `_core.pyi`: all axis methods that were typed loosely are typed; the package `__init__.pyi` was missing 12 exported names (`Shape`, `Note`, `Button`, `FilterCondition`, `ChartLayout`, ...) so `from rvgsrust_xlsxwriter import Shape` failed type checking.
+
+### Documentation
+- README: removed the incorrect claim that chart gridline formatting is impossible, and the "pattern and gradient fills not exposed" / "chart formatting not exposed" / "allow_date not implemented" / "full parity as of v0.2.28" / "currently 0.99.0" statements; added sections for images, textboxes and notes, document properties, array/dynamic formulas, cached results, axes and gridlines, and `low_memory`. MISSING.md rewritten as a name-mapping table. CONTRIBUTING lists the real minimum Rust version (1.89).
+- Every Python example in the README is now executed by the test suite (`tests/test_readme_examples.py`).
+
+### Tests
+- `tests/test_crate_gap_closure.py` checks each addition against the XML actually written.
+
 ## [0.4.3]
 
 ### Fixed

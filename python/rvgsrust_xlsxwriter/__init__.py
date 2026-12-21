@@ -75,7 +75,7 @@ Quick Start
 # code 2, taking the whole test job with it.
 from __future__ import annotations
 
-__version__ = "0.4.3"
+__version__ = "0.5.0"
 __author__ = "RVGS Team"
 __license__ = "MIT"
 
@@ -85,6 +85,12 @@ from rvgsrust_xlsxwriter._core import (
     Format,
     Table,
     PivotTable,
+    Image,
+    ShapeFont,
+    ShapeText,
+    ShapeFormat,
+    ShapeGradientFill,
+    ShapeGradientStop,
     PivotTableValueField,
     TableColumn,
     DataValidation,
@@ -191,6 +197,12 @@ __all__ = [
     "Format",
     "Table",
     "PivotTable",
+    "Image",
+    "ShapeFont",
+    "ShapeText",
+    "ShapeFormat",
+    "ShapeGradientFill",
+    "ShapeGradientStop",
     "PivotTableValueField",
     "TableColumn",
     "DataValidation",

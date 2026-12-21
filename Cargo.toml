@@ -1,6 +1,6 @@
 [package]
 name = "rvgsrust-xlsxwriter"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -25,6 +25,9 @@ pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"] }
 # (rust_xlsxwriter 0.106 itself declares 1.88 but resolves zip ^9 to latest).
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 
+# CURRENT: rust_xlsxwriter 0.106.0 + zip 9 (see CHANGELOG.md 0.3.7 and 0.5.0).
+# The notes below record earlier upgrades and are kept for their reasoning.
+#
 # rust_xlsxwriter 0.99.0 (upgraded from 0.98.2 -- breaking rename
 # XlsxError::TableNameReused -> XlsxError::NameReused does not affect this
 # binding: src/lib.rs only pattern-matches XlsxError::IoError and falls

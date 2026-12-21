@@ -95,3 +95,26 @@ def test_stub_return_annotations_match_runtime_behaviour():
                     wrong.append(f"{c.name}.{f.name} -> {type(result).__name__}")
     assert checked > 100, "probe skipped too much to be meaningful"
     assert not wrong, wrong[:15]
+
+
+def test_every_name_in___all___is_declared_in_the_package_stub():
+    """`from rvgsrust_xlsxwriter import Shape` worked at runtime but failed
+    type checking because the name was missing from __init__.pyi."""
+    pkg = importlib.import_module("rvgsrust_xlsxwriter")
+    tree = ast.parse(STUB.with_name("__init__.pyi").read_text())
+    declared = set()
+    for n in tree.body:
+        if isinstance(n, ast.ImportFrom):
+            declared |= {a.asname or a.name for a in n.names}
+        elif isinstance(n, (ast.FunctionDef, ast.ClassDef)):
+            declared.add(n.name)
+        elif isinstance(n, ast.Assign):
+            declared |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+    missing = sorted(set(pkg.__all__) - declared)
+    assert not missing, f"exported at runtime but missing from __init__.pyi: {missing}"
+
+
+def test_every_stub_class_exists_at_runtime():
+    tree = ast.parse(STUB.read_text())
+    missing = [n.name for n in tree.body if isinstance(n, ast.ClassDef) and not hasattr(core, n.name)]
+    assert not missing, missing
