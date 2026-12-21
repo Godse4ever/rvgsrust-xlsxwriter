@@ -1,0 +1,31 @@
+# rvgsrust-xlsxwriter
+
+> Python library (Rust core: rust_xlsxwriter 0.106.0, via PyO3) for writing .xlsx files, with Polars / pandas / PyArrow DataFrame support. Write-only: it cannot read or edit existing workbooks.
+
+Import everything from `rvgsrust_xlsxwriter`. Version 0.5.0. Requires Python 3.9+ (tested 3.9 - 3.13).
+
+## Conventions an assistant must follow
+
+- One writer: `ws.write(row, col, value, format=None)` (type from the Python value). There are NO write_number / write_string / write_boolean / write_blank / write_time. Others that exist: write_formula, write_url, write_rich_string, write_error, write_date(r,c,y,m,d), write_datetime(r,c,y,m,d,h,mi,s), write_date_py, write_datetime_py. Bulk: write_row, write_column, write_rows, write_columns, write_records, write_dataframe.
+- Setters mutate in place and return None, EXCEPT Format, Table, TableColumn, PivotTable and PivotTableValueField, which return self. Never chain setters on Chart*, Shape*, Note, Image, Button, DataValidation, ConditionalFormat*, Sparkline, FilterCondition.
+- Charts: `Chart("column")`; axis/legend/title are flat methods (`set_x_axis_*`, `set_y_axis_*`, `set_x2_axis_*`, `set_y2_axis_*`, `set_legend_*`, `set_title_*`). Series: `ChartSeries()` then `set_values("Sheet1!$A$1:$A$5")`, then `chart.push_series(series)`.
+- Images: path or `Image(path)` / `Image.from_bytes(b)`; Image has scaling, alt text, url.
+- Rows/columns are zero-based. Out-of-range values raise ValueError; bad enum strings raise ValueError listing the accepted values.
+- `constant_memory=True` / `low_memory=True` worksheets need rows written in order.
+- Save with `wb.close("file.xlsx")` or `wb.save_to_buffer()` (bytes).
+- Integers beyond 2**53 lose digits in Excel; the library warns. Convert long IDs to str.
+- NaN written via write() or from Polars/Arrow floats becomes the text "NAN"; pandas NaN, pd.NA, NaT are blank. datetime.time and timedelta are real Excel numbers.
+
+## Docs
+
+- [README.md](README.md): usage with runnable examples (every example is executed by the test suite)
+- [MIGRATION.md](MIGRATION.md): behaviour/signature/type changes and how to update code (from 0.3.x)
+- [CHANGELOG.md](CHANGELOG.md): every release
+- [MISSING.md](MISSING.md): how upstream rust_xlsxwriter names map to Python names; known limitations
+- `python/rvgsrust_xlsxwriter/_core.pyi`: complete type stubs (tests keep them in sync with the runtime)
+
+## Known limitations
+
+- ConditionalFormatIconSet.set_stop_if_true() is ignored (upstream bug in rust_xlsxwriter 0.105+).
+- Pivot tables store no cached data; Excel builds them when the file is opened.
+- No reading/editing of existing files; no serde-style struct serialisation.

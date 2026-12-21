@@ -6,10 +6,12 @@
 
 [![PyPI version](https://badge.fury.io/py/rvgsrust-xlsxwriter.svg)](https://pypi.org/project/rvgsrust-xlsxwriter/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![Python](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
+[![Python](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org)
 
 ---
+
+> **Upgrading from 0.3.x?** [MIGRATION.md](MIGRATION.md) lists every behaviour, signature and type change with before/after output and a find-and-replace table. **Using an AI assistant?** It ends with rules for assistants, and [llms.txt](llms.txt) summarises the conventions.
 
 ## Why RVGSRust-XLSXWriter?
 
@@ -220,6 +222,22 @@ ws.merge_range(2, 0, 4, 0, "Vertical Label", merge_fmt)
 ws.write_formula(5, 0, "=SUM(A1:A4)")
 ws.write_formula(5, 1, "=AVERAGE(B1:B4)", money_format)
 
+# Excel's newer functions (UNIQUE, FILTER, XLOOKUP, GROUPBY, REGEXTEST, ...)
+# and trim-range references (A1:.A10) are recognised automatically.
+ws.write_formula(0, 6, "=UNIQUE(A1:A4)")
+
+# Explicit array formulas over a range, and explicit dynamic formulas
+ws.write_array_formula(0, 3, 3, 3, "{=A1:A4*2}")
+ws.write_dynamic_array_formula(0, 8, 3, 8, "=_xlfn.UNIQUE(A1:A4)")
+ws.write_dynamic_formula(0, 10, "=_xlfn.SORT(A1:A4)", money_format)
+
+# Cached results. Excel recalculates on open, but viewers and libraries that
+# don't (previewers, pandas/openpyxl reads) show whatever is stored: 0 unless
+# you set it.
+ws.write_formula(6, 0, "=SUM(A1:A4)")
+ws.set_formula_result(6, 0, "10")
+ws.set_formula_result_default("0")     # for every formula without its own result
+
 # Hyperlink -- full signature is write_url(row, col, url, format=None,
 # text=None, tip=None). `text` overrides the displayed label (defaults
 # to the URL itself); `tip` sets the hover tooltip. Note for anyone
@@ -245,6 +263,7 @@ configured with. `write_error()` is the only way to get a cell that
 Excel and readers like openpyxl recognize as `data_type == "e"`.
 
 ```python
+bold_format = wb.add_format().set_bold()
 ws.write_error(0, 0, "#N/A")
 ws.write_error(0, 1, "#DIV/0!", bold_format)
 ```
@@ -267,8 +286,23 @@ ws.write_date(0, 0, 2024, 1, 15, date_fmt)
 ### Images
 
 ```python
-ws.insert_image(0, 0, "logo.png")
+ws.insert_image(0, 0, "logo.png")                 # a path is enough
+
+# An Image object carries the options
+logo = Image("logo.png")                          # or Image.from_bytes(data)
+logo.set_scale_width(0.5)
+logo.set_scale_height(0.5)                        # or set_width()/set_height()
+logo.set_alt_text("Company logo")
+logo.set_url("https://example.com/")              # make it a hyperlink
+logo.set_object_movement("move_and_size_with_cells")
+ws.insert_image(2, 2, logo)
+ws.insert_image_with_offset(2, 8, logo, 10, 5)    # x/y offset in pixels
+ws.insert_image_fit_to_cell(10, 0, logo)          # also *_centered
+ws.embed_image(12, 0, logo)                       # in-cell picture
 ```
+
+`Image.width()` / `height()` return the file's own pixel size, not the
+scaled size.
 
 ### Sheet Operations
 
@@ -280,8 +314,17 @@ ws.hide()                          # Hide sheet
 ws.set_tab_color("red")            # Color the sheet tab
 ws.protect("password")             # Password protect
 ws.autofit()                       # Auto-fit columns
+ws.autofit(max_width=300)          # ...but never wider than 300 pixels
 ws.autofilter(0, 0, 100, 4)        # Add filter dropdowns over A1:E101
+ws.set_very_hidden()               # hidden, and absent from Excel's Unhide list
+ws.set_default_row_height_pixels(24)
+ws.set_column_range_width_pixels(0, 3, 120)
+ws.set_column_range_hidden(5, 6)
+ws.set_freeze_panes_top_cell(10, 0)
 ```
+
+`autofit()` measures the *formatted* text, so a cell with a long date or
+currency format gets a column wide enough to show it.
 
 ### Defined Names
 
@@ -677,10 +720,12 @@ range you want validated into that one call. `allow_any_value()` clears
 a rule while keeping the input/error messages, useful for a validation
 that's purely informational.
 
-Not yet implemented: `allow_date`/`allow_time` range rules, and the
-cell-reference formula variants of the numeric/text-length/date/time
-rules (comparing against a cell instead of a literal value) -- see
-MISSING.md.
+Each rule also has a `*_formula` variant that compares against a cell or
+formula instead of a literal: `allow_whole_number_formula`,
+`allow_decimal_number_formula`, `allow_text_length_formula`,
+`allow_date_formula` and `allow_time_formula`, e.g.
+`dv.allow_whole_number_formula("greater_than", "=$B$1")`. Date and time
+rules are `allow_date` / `allow_time`.
 
 ## Row and Column Grouping
 
@@ -728,6 +773,63 @@ Functions: `sum`, `count`, `average`, `max`, `min`, `product`, `count_numbers`, 
 **Limitation (upstream):** the pivot's computed data isn't stored in the file. Excel builds it from the source range when the file is opened (and asks to save on close). Viewers that don't refresh pivots on load, such as some previewers and libraries, show an empty pivot table.
 
 `Workbook.add_custom_ui(path)` embeds a custom ribbon `customUI` XML file.
+
+## Textboxes, notes and buttons
+
+```python
+box = Shape.textbox()
+box.set_text("Quarterly review")
+box.set_width(240)
+box.set_height(60)
+
+font = ShapeFont()
+font.set_bold()
+font.set_size(14.0)
+font.set_color("#1F4E79")
+box.set_font(font)
+
+look = ShapeFormat()
+look.set_line_color("#1F4E79")
+look.set_line_width(2.0)
+look.set_line_dash_type("long_dash")
+look.set_solid_fill_color("#DDEBF7")
+box.set_format(look)             # also set_pattern_fill() and set_gradient_fill()
+
+align = ShapeText()
+align.set_horizontal_alignment("center")
+align.set_vertical_alignment("middle_centered")
+box.set_text_options(align)
+
+box.set_url("https://example.com/")      # click-through
+# box.set_text_link("=Sheet1!$A$1")     # or show a cell's value instead
+ws.insert_shape(3, 3, box)
+
+note = Note("Check this figure")
+note.set_author("Ann")
+note.add_author_prefix(False)            # omit the leading "Ann:"
+ws.insert_note(0, 0, note)
+```
+
+Gradients take 2-10 `ShapeGradientStop(color, position)` objects in a
+`ShapeGradientFill`; patterns are Excel's 48 named patterns in snake case
+(`"small_grid"`, `"wave"`, `"dotted5_percent"`, ...). `Shape`, `Note`, `Button`
+and `Image` all accept `set_object_movement()`.
+
+## Document properties
+
+```python
+wb.set_properties(
+    title="Q3 results", author="Ann", subject="Finance", keywords="q3,sales",
+    comments="Draft", manager="Bob", company="Acme", category="Reports",
+    status="Final", hyperlink_base="https://example.com/",
+    creation_datetime=dt.datetime(2026, 10, 1, 9, 30),
+    custom={"Project": "Atlas", "Revision": 7, "Ratio": 1.5, "Approved": True,
+            "Due": dt.datetime(2026, 12, 1)},
+)
+```
+
+Custom values may be `str`, `int` (32-bit), `float`, `bool` or a
+`date`/`datetime`; anything else raises `TypeError`.
 
 ## Sparklines
 
@@ -813,9 +915,12 @@ Series are built separately and attached with `Chart.push_series()`.
 Axes, titles and legends are **not** separate objects, because their
 constructors are `pub(crate)` upstream. They are flattened onto `Chart` as
 `set_title_name` / `set_title_hidden` / `set_title_overlay`,
-`set_x_axis_*` and `set_y_axis_*` (`name`, `min`, `max`, `major_unit`,
+`set_x_axis_*`, `set_y_axis_*`, `set_x2_axis_*` and `set_y2_axis_*` -- all
+four axes have the same methods (`name`, `min`, `max`, `major_unit`,
 `minor_unit`, `log_base`, `num_format`, `hidden`, `reverse`,
-`major_gridlines`, `minor_gridlines`, plus `date_axis` / `text_axis` on x),
+`major_gridlines`, `minor_gridlines`, `major_gridlines_line`,
+`minor_gridlines_line`, `crossing`, `label_position`, tick and unit
+settings, `date_axis` / `text_axis`, `min_date` / `max_date`, ...) --
 and `set_legend_position` / `set_legend_hidden` / `set_legend_overlay`.
 
 Legend positions are `right`, `left`, `top`, `bottom`, `top_right`. There
@@ -826,8 +931,18 @@ Note that `set_title_hidden()`, `set_legend_hidden()`,
 `set_x_axis_reverse()`, `set_y_axis_reverse()`, `show_hidden_data()` and
 `show_na_as_empty_cell()` take no arguments, matching upstream.
 
-Chart formatting (`ChartFormat`, `ChartFont`) and series decorations
-(`ChartMarker`, `ChartTrendline`, `ChartDataLabel`) are not exposed yet.
+Gridlines are styled with a `ChartFormat`, the same object used for
+series lines and fills:
+
+```python
+chart = Chart("line")
+grid = ChartFormat()
+grid.set_line_color("#D9D9D9")
+grid.set_line_width(0.5)
+grid.set_line_dash_type("dash")
+chart.set_y_axis_major_gridlines(True)
+chart.set_y_axis_major_gridlines_line(grid)   # also set_x_axis_..., x2, y2
+```
 
 ### Chart formatting
 
@@ -879,7 +994,23 @@ Attachment points: `ChartSeries.set_format`, and on `Chart`
 `set_x_axis_name_font` / `set_x_axis_format` / `set_x_axis_name_format`,
 the same four for `y_axis`, and `set_legend_font` / `set_legend_format`.
 
-Pattern and gradient fills are not exposed yet.
+Pattern and gradient fills use their own objects:
+
+```python
+fmt = ChartFormat()
+pattern = ChartPatternFill()
+pattern.set_pattern("small_grid")
+pattern.set_foreground_color("#1F4E79")
+pattern.set_background_color("#FFFFFF")
+fmt.set_pattern_fill(pattern)
+
+gradient = ChartGradientFill()
+gradient.set_gradient_stops([ChartGradientStop("#FFFFFF", 0), ChartGradientStop("#1F4E79", 100)])
+gradient.set_type("linear")
+gradient.set_angle(90)
+other = ChartFormat()
+other.set_gradient_fill(gradient)
+```
 
 ### Series markers, trendlines and data labels
 
@@ -1000,6 +1131,13 @@ during a multi-second export and freezing solid for it. If you're writing
 large workbooks from a Qt/Tk/wx application, or from a request handler that
 also serves other work, this matters more than raw throughput.
 
+### `low_memory` mode
+
+`add_worksheet(low_memory=True)` is rust_xlsxwriter's other streaming mode.
+It carries the same restrictions as `constant_memory` (rows written in
+order) and gets the same fail-loudly row-order guard. The two are
+alternatives; passing both raises `ValueError`.
+
 ### When `constant_memory` helps
 
 `constant_memory=True` flushes rows to disk as they're written instead of
@@ -1073,40 +1211,43 @@ deliberate design win.
 
 ## Known limitations
 
-- **Icon sets ignore `set_stop_if_true()`.** `ConditionalFormatIconSet.set_stop_if_true(True)` is accepted but nothing is written, because `rust_xlsxwriter` 0.105 and 0.106 dropped it for icon sets (0.99 wrote it). Other conditional format types are unaffected. This is an upstream bug, tracked in [MISSING.md](MISSING.md); it will be fixed when upstream fixes it.
+- **Icon sets ignore `set_stop_if_true()`.** `ConditionalFormatIconSet.set_stop_if_true(True)` is accepted but nothing is written, because `rust_xlsxwriter` 0.105 and 0.106 dropped it. The five classic icon sets (arrows, traffic lights, symbols, ...) wrote it in 0.3.6; the Excel-2010 sets (3 triangles, 3 stars, 5 boxes) never did. Other conditional format types are unaffected. This is an upstream bug, tracked in [MISSING.md](MISSING.md); it will be fixed when upstream fixes it.
 - **Pivot tables are built by Excel on open.** The computed pivot data isn't stored in the file, so previewers and libraries that don't refresh pivots show an empty one.
 - **Integers beyond 2**53 lose digits** (Excel stores numbers as 64-bit floats). A warning is raised; convert long IDs to strings if you need every digit.
 - **NaN / Infinity** written via `write()` or from Polars/Arrow float columns appear as the text `NAN` / `INF`, because Excel has no NaN. pandas NaN is written as a blank cell. Replace NaN with `None` first if you want blanks everywhere.
 - **Fast DataFrame path supports** ints, floats, strings, bool, date and timestamp columns. Categorical, Decimal, Time, Duration, Binary and Null columns raise `TypeError` from `Worksheet.write_dataframe()` and use the (slower) per-cell fallback in `write_pandas_dataframe()` / `write_polars_dataframe()`.
 - **pandas index:** a non-range index may be written as an extra column (`__index_level_0__` for an unnamed one) by `write_dataframe()`; use `df.reset_index(drop=True)` first to avoid it.
 - **Unrecognised Python objects** (bytes, lists, dicts, sets, complex) are written as their `str()` text. Timezone-aware timestamps are written as UTC wall-clock time (with a warning).
-- **Chart gridline formatting** (color, weight, dash) can't be set: upstream has no API for it. The on/off toggles are available.
+- **`set_automatic_axis()` and `set_text_axis()` share one flag**, exactly as upstream defines them, and the XML written depends on the axis type (see the method docstrings).
 
 ## API Parity
 
-[MISSING.md](MISSING.md) tracks the exposed Python API against
-rust_xlsxwriter (currently 0.99.0; re-checked line-by-line against
-source through the 0.96->0.98.2->0.99.0 upgrades -- see MISSING.md's
-own notes) and lists anything not yet wrapped, with upstream
-`file:line` references, a suggested Python API shape, and a priority
-for each. Sparklines, cell/row/column/range formats, page setup and
-print settings, and per-side border naming are all at full parity now
--- an earlier audit pass had flagged per-side borders as missing
-entirely, which was a false positive from a naming mismatch, and
-separately the naming itself (`set_top_border` vs upstream's
-`set_border_top`) has since been reconciled: both spellings work, the
-reversed ones kept for compatibility.
+The package wraps **rust_xlsxwriter 0.106.0** (the current release) and is
+checked against it method by method; [MISSING.md](MISSING.md) records the
+result and how each upstream name maps to a Python one. Every user-facing
+capability of the crate is exposed, with these deliberate differences:
 
-Worksheet, Workbook, and Chart are all fully closed -- full API parity
-is reached as of v0.2.28. Two deliberate, permanent exceptions remain:
-serde serialisation (a Cargo-feature-gated Rust generic with no direct
-Python equivalent; evaluated and decided not worth pursuing) and Chart
-gridline formatting (no upstream API to bind to at all). `Conditional
-formats`
-and `Format`
-are both at full parity too (`Format` except `set_font_scheme()`, deliberately
-not exposed) -- see [MISSING.md](MISSING.md) for the remaining known
-limitations.
+- The typed writers `write_number`, `write_string`, `write_boolean`,
+  `write_blank` and their `_with_format` forms are one
+  `write(row, col, value, format=None)` that picks the type from the Python
+  value. Dates also have `write_date` / `write_datetime` (date parts as
+  arguments) and `write_date_py` / `write_datetime_py` (Python objects);
+  `write_url`, `write_rich_string`, `write_row`, `write_column`, `write_rows`
+  and `write_columns` take an optional `format`.
+- Chart, axis, legend and title constructors are `pub(crate)` upstream, so
+  they are flat methods on `Chart` (`set_x_axis_*`, `set_title_*`, ...), and
+  charts are built with `Chart("column")` instead of `Chart::new_column()`.
+- Upstream's `autofit_to_max_width()` is deprecated; use
+  `autofit(max_width=...)` or `set_autofit_max_width()`.
+- serde (`serialize*`, `deserialize_headers*`) is a Rust-generic feature with
+  no Python equivalent; use `write_dataframe()` / `write_rows()` instead.
+- Rust ownership helpers (`worksheets()`, `worksheet_from_name()`, `save()`
+  vs `save_to_writer()`, ...) are replaced by the objects `add_worksheet()`
+  returns and by `close(path)` / `save_to_buffer()`.
+
+One upstream bug is passed through rather than worked around: icon-set
+`set_stop_if_true()` is dropped by rust_xlsxwriter 0.105+ (see Known
+limitations).
 
 ## Performance TODO
 

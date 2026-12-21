@@ -69,13 +69,13 @@ Quick Start
 
 # from __future__ import annotations makes all annotations lazily
 # evaluated strings, letting us use PEP 604 unions (str | None) even
-# under Python 3.8/3.9 which don't support the runtime | operator on
-# types. Without this, importing this module on 3.8/3.9 fails with
+# under Python 3.9 which doesn't support the runtime | operator on
+# types. Without this, importing this module on 3.9 fails with
 # TypeError at the annotated line -> pytest collection exits with
 # code 2, taking the whole test job with it.
 from __future__ import annotations
 
-__version__ = "0.4.3"
+__version__ = "0.5.0"
 __author__ = "RVGS Team"
 __license__ = "MIT"
 
@@ -85,6 +85,12 @@ from rvgsrust_xlsxwriter._core import (
     Format,
     Table,
     PivotTable,
+    Image,
+    ShapeFont,
+    ShapeText,
+    ShapeFormat,
+    ShapeGradientFill,
+    ShapeGradientStop,
     PivotTableValueField,
     TableColumn,
     DataValidation,
@@ -191,6 +197,12 @@ __all__ = [
     "Format",
     "Table",
     "PivotTable",
+    "Image",
+    "ShapeFont",
+    "ShapeText",
+    "ShapeFormat",
+    "ShapeGradientFill",
+    "ShapeGradientStop",
     "PivotTableValueField",
     "TableColumn",
     "DataValidation",

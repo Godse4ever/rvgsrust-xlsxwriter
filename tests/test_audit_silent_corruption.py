@@ -132,7 +132,7 @@ def test_every_runtime_method_is_declared_in_the_stub():
     runtime method with no stub entry is a typing bug for every user."""
     core = importlib.import_module("rvgsrust_xlsxwriter._core")
     stub = Path(core.__file__).with_name("_core.pyi")
-    tree = ast.parse(stub.read_text())
+    tree = ast.parse(stub.read_text(encoding="utf-8"))
     declared = {
         n.name: {f.name for f in n.body if isinstance(f, ast.FunctionDef)}
         for n in tree.body if isinstance(n, ast.ClassDef)
