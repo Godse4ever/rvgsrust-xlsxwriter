@@ -17,15 +17,24 @@ from rvgsrust_xlsxwriter import (
 PNG = str(Path(__file__).with_name("_t.png"))
 
 
+def _make_png(width=40, height=30):
+    import struct
+    import zlib
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _png():
-    src = Path("/tmp/img/t.png")
-    if src.exists():
-        Path(PNG).write_bytes(src.read_bytes())
-    else:  # minimal valid 1x1 PNG
-        import base64
-        Path(PNG).write_bytes(base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))
+    """A deterministic 40x30 PNG written next to the tests (nothing outside
+    the repo is needed, so CI and local runs behave identically)."""
+    Path(PNG).write_bytes(_make_png())
     yield
     Path(PNG).unlink(missing_ok=True)
 
