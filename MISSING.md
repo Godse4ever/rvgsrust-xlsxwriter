@@ -11,7 +11,8 @@ changelog item from 0.98.2 to 0.106.0 through the Python API (see
 
 | rust_xlsxwriter | Python |
 |---|---|
-| `write_number`, `write_string`, `write_boolean`, `write_blank`, `write_datetime`, `write_date`, `write_time`, and every `*_with_format` form | `write(row, col, value, format=None)` (type taken from the value) |
+| `write_number`, `write_string`, `write_boolean`, `write_blank`, and every `*_with_format` form | `write(row, col, value, format=None)` (type taken from the value) |
+| `write_datetime`, `write_date` (taking an `ExcelDateTime`) | `write()` with a `date`/`datetime`/`time`, or `write_date_py` / `write_datetime_py`; `write_date(r, c, y, m, d)` and `write_datetime(r, c, y, m, d, h, mi, s)` take the parts |
 | `write_row_with_format`, `write_column_with_format` | `write_row` / `write_column(..., format=)` |
 | `write_row_matrix` / `write_column_matrix` | `write_rows` / `write_columns` |
 | `write_url_with_text` / `_with_options` / `_with_format` | `write_url(..., text=, tip=, format=)` |
@@ -45,13 +46,15 @@ tolerates a derived struct. Use `write_dataframe()`, `write_rows()` or
 ## Known limitations
 
 **Upstream bug (icon sets).** `ConditionalFormatIconSet.set_stop_if_true()` is
-accepted but `stopIfTrue` is not written by rust_xlsxwriter 0.105 and 0.106
-(0.99 wrote it); the binding passes the call straight through. The strict xfail
+accepted but `stopIfTrue` is not written by rust_xlsxwriter 0.105 and 0.106;
+the five classic icon sets (arrows, traffic lights, symbols, ...) wrote it in
+package 0.3.6, while the Excel-2010 sets (3 triangles, 3 stars, 5 boxes) never
+did. The binding passes the call straight through. The strict xfail
 `tests/test_icon_sets.py::test_multi_range_and_stop_if_true` flips to a failure
 the moment upstream fixes it -- remove the marker then. Not worked around
 locally. Suggested upstream report: *"ConditionalFormatIconSet::set_stop_if_true()
 has no effect: `stopIfTrue=\"1\"` is missing from the `<cfRule type=\"iconSet\">`
-element in 0.105.0/0.106.0 although 0.99.x wrote it."*
+element in 0.105.0/0.106.0 for the classic icon types although 0.99.x wrote it."*
 
 **`set_automatic_axis()` / `set_text_axis()`** share one flag upstream, and the
 `<c:auto>` element is written when it is off on a category axis and on when it

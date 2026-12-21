@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+> Upgrading from 0.3.x? See [MIGRATION.md](MIGRATION.md) for every behaviour, signature and type change in one place.
+
 ## [0.5.0]
 
 Closes every remaining gap against rust_xlsxwriter 0.106.0, and corrects documentation that had gone stale. After this release the whole user-facing API of the crate is exposed (see MISSING.md for how upstream names map to Python).
@@ -23,6 +25,7 @@ Closes every remaining gap against rust_xlsxwriter 0.106.0, and corrects documen
 - `_core.pyi`: all axis methods that were typed loosely are typed; the package `__init__.pyi` was missing 12 exported names (`Shape`, `Note`, `Button`, `FilterCondition`, `ChartLayout`, ...) so `from rvgsrust_xlsxwriter import Shape` failed type checking.
 
 ### Documentation
+- **MIGRATION.md** (behaviour changes with before/after output, signature changes, deprecations, type-annotation changes, build requirements, a find-and-replace table, and rules for AI assistants) and **llms.txt** (machine-readable conventions). `tests/test_migration_claims.py` checks the claims in them against the live library.
 - README: removed the incorrect claim that chart gridline formatting is impossible, and the "pattern and gradient fills not exposed" / "chart formatting not exposed" / "allow_date not implemented" / "full parity as of v0.2.28" / "currently 0.99.0" statements; added sections for images, textboxes and notes, document properties, array/dynamic formulas, cached results, axes and gridlines, and `low_memory`. MISSING.md rewritten as a name-mapping table. CONTRIBUTING lists the real minimum Rust version (1.89).
 - Every Python example in the README is now executed by the test suite (`tests/test_readme_examples.py`).
 

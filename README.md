@@ -6,10 +6,12 @@
 
 [![PyPI version](https://badge.fury.io/py/rvgsrust-xlsxwriter.svg)](https://pypi.org/project/rvgsrust-xlsxwriter/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org)
 
 ---
+
+> **Upgrading from 0.3.x?** [MIGRATION.md](MIGRATION.md) lists every behaviour, signature and type change with before/after output and a find-and-replace table. **Using an AI assistant?** It ends with rules for assistants, and [llms.txt](llms.txt) summarises the conventions.
 
 ## Why RVGSRust-XLSXWriter?
 
@@ -1209,7 +1211,7 @@ deliberate design win.
 
 ## Known limitations
 
-- **Icon sets ignore `set_stop_if_true()`.** `ConditionalFormatIconSet.set_stop_if_true(True)` is accepted but nothing is written, because `rust_xlsxwriter` 0.105 and 0.106 dropped it for icon sets (0.99 wrote it). Other conditional format types are unaffected. This is an upstream bug, tracked in [MISSING.md](MISSING.md); it will be fixed when upstream fixes it.
+- **Icon sets ignore `set_stop_if_true()`.** `ConditionalFormatIconSet.set_stop_if_true(True)` is accepted but nothing is written, because `rust_xlsxwriter` 0.105 and 0.106 dropped it. The five classic icon sets (arrows, traffic lights, symbols, ...) wrote it in 0.3.6; the Excel-2010 sets (3 triangles, 3 stars, 5 boxes) never did. Other conditional format types are unaffected. This is an upstream bug, tracked in [MISSING.md](MISSING.md); it will be fixed when upstream fixes it.
 - **Pivot tables are built by Excel on open.** The computed pivot data isn't stored in the file, so previewers and libraries that don't refresh pivots show an empty one.
 - **Integers beyond 2**53 lose digits** (Excel stores numbers as 64-bit floats). A warning is raised; convert long IDs to strings if you need every digit.
 - **NaN / Infinity** written via `write()` or from Polars/Arrow float columns appear as the text `NAN` / `INF`, because Excel has no NaN. pandas NaN is written as a blank cell. Replace NaN with `None` first if you want blanks everywhere.
@@ -1225,11 +1227,13 @@ checked against it method by method; [MISSING.md](MISSING.md) records the
 result and how each upstream name maps to a Python one. Every user-facing
 capability of the crate is exposed, with these deliberate differences:
 
-- The typed writers (`write_number`, `write_string`, `write_boolean`,
-  `write_datetime`, ... and their `_with_format` forms) are one
+- The typed writers `write_number`, `write_string`, `write_boolean`,
+  `write_blank` and their `_with_format` forms are one
   `write(row, col, value, format=None)` that picks the type from the Python
-  value; `write_url`, `write_rich_string`, `write_row`/`write_column`/
-  `write_rows`/`write_columns` take an optional `format`.
+  value. Dates also have `write_date` / `write_datetime` (date parts as
+  arguments) and `write_date_py` / `write_datetime_py` (Python objects);
+  `write_url`, `write_rich_string`, `write_row`, `write_column`, `write_rows`
+  and `write_columns` take an optional `format`.
 - Chart, axis, legend and title constructors are `pub(crate)` upstream, so
   they are flat methods on `Chart` (`set_x_axis_*`, `set_title_*`, ...), and
   charts are built with `Chart("column")` instead of `Chart::new_column()`.
