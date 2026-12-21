@@ -10,17 +10,18 @@ same input), a few *signatures* (new optional arguments only), *type
 annotations*, and *build requirements*. Nothing needs editing unless you hit a
 row in section 1, 4 or 5.
 
-Tested on Python 3.9 - 3.13.
+Supported and tested: Python 3.9 - 3.13.
 
 ## Upgrade checklist
 
-1. `pip install -U rvgsrust-xlsxwriter` and run your tests.
-2. If you treat warnings as errors (`-W error`, `filterwarnings = error`), see
+1. **Python 3.8 is no longer supported** (`requires-python >= 3.9`). On 3.8 pip keeps you on the last compatible release; upgrade Python first.
+2. `pip install -U rvgsrust-xlsxwriter` and run your tests.
+3. If you treat warnings as errors (`-W error`, `filterwarnings = error`), see
    *Large integers* below: a new `UserWarning` can now be raised.
-3. If anything compares workbook output byte-for-byte or checks column widths,
+4. If anything compares workbook output byte-for-byte or checks column widths,
    see *autofit*, *group_rows* and *first tab* below.
-4. If you run a type checker, see section 4.
-5. If you build from source, you need Rust 1.89+ (section 5).
+5. If you run a type checker, see section 4.
+6. If you build from source, you need Rust 1.89+ (section 5).
 
 ## 1. Behaviour changes (same call, different result)
 
@@ -137,6 +138,7 @@ list is in CHANGELOG.md, 0.4.0 - 0.5.0).
 
 ## 5. Build and platform
 
+- **Python 3.9+** is required (3.8 dropped). Wheels are `cp39-abi3`.
 - Building from source needs **Rust 1.89+** (was 1.88; the README badge and
   CONTRIBUTING say the same). Prebuilt wheels are unaffected.
 - Dependencies: `rust_xlsxwriter` 0.99 -> 0.106, `zip` 8 -> 9 (all 8.x were

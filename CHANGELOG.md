@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Closes every remaining gap against rust_xlsxwriter 0.106.0, and corrects documentation that had gone stale. After this release the whole user-facing API of the crate is exposed (see MISSING.md for how upstream names map to Python).
 
+### Changed (breaking)
+- **Python 3.8 is no longer supported.** `requires-python` is now `>=3.9` (it was never tested on 3.8: CI covers 3.9 - 3.13, and 3.8 has been end-of-life since October 2024). The wheels are built against the 3.9 stable ABI (`cp39-abi3`), so pip on Python 3.8 will refuse the install with a clear message instead of failing at import.
+
 ### Added
 - **Chart axes:** `set_x2_axis_*` and `set_y2_axis_*` now have the same methods as the x/y axes (they lacked 13), `set_y_axis_date_axis` / `set_y_axis_text_axis` and the y2 equivalents, and all four axes gain `set_*_axis_major_gridlines_line()` / `minor_gridlines_line()` (style gridlines with a `ChartFormat`), `automatic_axis`, `label_layout` and `minor_unit_date_type`. `Chart.set_axis_ids()` / `set_axis2_ids()`.
 - **`Image` class** (`Image(path)`, `Image.from_bytes(data)`) with `set_width/height`, `set_scale_width/height`, `set_scale_to_size`, `set_alt_text`, `set_decorative`, `set_url`, `set_object_movement`, and the file's `width()/height()/width_dpi()/height_dpi()`. Every image method (`insert_image`, `insert_image_with_offset`, `embed_image`, `embed_image_with_format`, `insert_image_fit_to_cell*`, background image) accepts a path or an `Image`.

@@ -140,3 +140,15 @@ def test_icon_set_wording_matches_reality():
     # documented as "not written for any icon set" in 0.5.0; this xfails the
     # moment upstream fixes it, which is the cue to update MIGRATION.md.
     assert not any(written(i) for i in ("three_traffic_lights", "three_arrows", "three_triangles", "five_boxes"))
+
+
+def test_python_version_floor_is_consistent_everywhere():
+    """One minimum Python, stated the same way in every file that mentions it."""
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'requires-python = ">=3.9"' in pyproject
+    assert "Python :: 3.8" not in pyproject and "Python :: 3.9" in pyproject
+    assert '"abi3-py39"' in (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    assert "Python-3.9%2B" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Python 3.9+" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    ci = (ROOT / ".github/workflows/CI.yml").read_text(encoding="utf-8")
+    assert "python: '3.9'" in ci and "python: '3.8'" not in ci

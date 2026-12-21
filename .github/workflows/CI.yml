@@ -86,9 +86,9 @@ jobs:
     - name: Run tests
       run: pytest tests/ -v
 
-  # This crate builds against pyo3's stable ABI (abi3-py38, see
+  # This crate builds against pyo3's stable ABI (abi3-py39, see
   # Cargo.toml), which means a single wheel per OS/architecture works
-  # across Python 3.8-3.12 -- there is no need to rebuild once per
+  # across Python 3.9 and newer -- there is no need to rebuild once per
   # Python version like a non-abi3 extension would.
   #
   # Linux wheels are built inside a manylinux_2_17 container via

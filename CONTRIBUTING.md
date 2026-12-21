@@ -9,7 +9,7 @@ Thank you for your interest in contributing! This project is built with Rust (Py
 - Rust 1.89+ (`rustup update`) -- the `rust-version` in `Cargo.toml`, set by
   the `zip` 9.8+ dependency of `rust_xlsxwriter 0.106` (CI's `msrv` job checks
   it; see the comments in `Cargo.toml` for the history)
-- Python 3.8+
+- Python 3.9+
 - `maturin` (`pip install maturin`)
 
 ### Build

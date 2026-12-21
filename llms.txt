@@ -2,7 +2,7 @@
 
 > Python library (Rust core: rust_xlsxwriter 0.106.0, via PyO3) for writing .xlsx files, with Polars / pandas / PyArrow DataFrame support. Write-only: it cannot read or edit existing workbooks.
 
-Import everything from `rvgsrust_xlsxwriter`. Version 0.5.0. Python 3.9+ tested.
+Import everything from `rvgsrust_xlsxwriter`. Version 0.5.0. Requires Python 3.9+ (tested 3.9 - 3.13).
 
 ## Conventions an assistant must follow
 
