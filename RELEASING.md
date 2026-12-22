@@ -54,6 +54,15 @@ GitHub environment, and PyPI requires the two to agree.
    git push origin v0.2.1
    ```
 
+After the PyPI upload succeeds, the `github-release` job creates the matching
+**GitHub Release** (title `vX.Y.Z`, notes taken from `CHANGELOG.md` by
+`scripts/release_notes.py`, wheels and sdist attached). PyPI and GitHub
+Releases are separate systems; the Releases page only shows what that job (or
+a person) creates. If a release already exists for the tag the job leaves it
+alone, so a hand-written one is never overwritten. Versions that were merged
+but never tagged have their changelog sections folded into the next release
+automatically.
+
 The `publish` job verifies the tag matches all three declared versions
 before uploading, and fails the release if any disagree. **A PyPI version
 number can never be reused, even after deletion**, so a mismatched tag
