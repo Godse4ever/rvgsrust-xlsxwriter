@@ -45,16 +45,15 @@ tolerates a derived struct. Use `write_dataframe()`, `write_rows()` or
 
 ## Known limitations
 
-**Upstream bug (icon sets).** `ConditionalFormatIconSet.set_stop_if_true()` is
-accepted but `stopIfTrue` is not written by rust_xlsxwriter 0.105 and 0.106;
-the five classic icon sets (arrows, traffic lights, symbols, ...) wrote it in
-package 0.3.6, while the Excel-2010 sets (3 triangles, 3 stars, 5 boxes) never
-did. The binding passes the call straight through. The strict xfail
-`tests/test_icon_sets.py::test_multi_range_and_stop_if_true` flips to a failure
-the moment upstream fixes it -- remove the marker then. Not worked around
-locally. Suggested upstream report: *"ConditionalFormatIconSet::set_stop_if_true()
-has no effect: `stopIfTrue=\"1\"` is missing from the `<cfRule type=\"iconSet\">`
-element in 0.105.0/0.106.0 for the classic icon types although 0.99.x wrote it."*
+**"Stop If True" on data bars, color scales and icon sets.** Excel does not
+offer it for these rule types (Microsoft: "You can't select or clear the Stop
+If True check box if the rule formats by using a data bar, color scale, or
+icon set"), so rust_xlsxwriter 0.105+ deliberately never writes it for them
+(upstream commit 02a297e, verified against files made by Excel). The setter
+remains on `ConditionalFormat2ColorScale`, `ConditionalFormat3ColorScale`,
+`ConditionalFormatDataBar` and `ConditionalFormatIconSet` for API symmetry and
+emits a `UserWarning` when enabled. Not a bug; earlier notes calling it an
+upstream regression were wrong.
 
 **`set_automatic_axis()` / `set_text_axis()`** share one flag upstream, and the
 `<c:auto>` element is written when it is off on a category axis and on when it

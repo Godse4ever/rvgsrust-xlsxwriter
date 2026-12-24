@@ -183,20 +183,19 @@ def test_custom_icon_no_icon_and_greater_than():
 # ---------------------------- common CF settings ----------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="rust_xlsxwriter 0.105/0.106 accepts set_stop_if_true() on icon "
-    "sets but no longer writes stopIfTrue (worked in 0.99). Upstream bug.",
-)
-def test_multi_range_and_stop_if_true():
+def test_multi_range_and_stop_if_true_is_ignored_with_a_warning():
+    """Excel has no "Stop If True" for icon sets (Microsoft: the check box
+    can't be selected for data bar, color scale or icon set rules), and
+    rust_xlsxwriter 0.105+ never writes it. We warn instead of staying silent."""
     def build(ws):
         cf = ConditionalFormatIconSet()
         cf.set_multi_range("A1:A5,C1:C5")
-        cf.set_stop_if_true(True)
+        with pytest.warns(UserWarning, match="Stop If True"):
+            cf.set_stop_if_true(True)
         ws.add_conditional_format(0, 0, 4, 0, cf)
 
     sheet = _apply(build)
-    assert 'stopIfTrue="1"' in sheet
+    assert "stopIfTrue" not in sheet and 'sqref="A1:A5 C1:C5"' in sheet
 
 
 def test_add_conditional_format_rejects_non_cf_object():

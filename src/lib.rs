@@ -765,6 +765,25 @@ enum CellValue<'a> {
     Duration(f64),
 }
 
+/// Excel's Conditional Formatting dialog doesn't let you tick "Stop If True"
+/// for a rule that formats with a data bar, color scale or icon set
+/// (Microsoft: "You can't select or clear the Stop If True check box if the
+/// rule formats by using a data bar, color scale, or icon set"), so
+/// rust_xlsxwriter 0.105+ deliberately never writes it for them. The setter
+/// stays for API symmetry; this makes the no-op visible instead of silent.
+fn warn_stop_if_true_ignored(py: Python<'_>, kind: &str) -> PyResult<()> {
+    let cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
+    PyErr::warn_bound(
+        py,
+        cls.as_any(),
+        &format!(
+            "set_stop_if_true() has no effect on {kind}: Excel doesn't offer \"Stop If True\" \
+             for data bars, color scales or icon sets, so it is never written."
+        ),
+        1,
+    )
+}
+
 /// Largest integer an f64 holds exactly. Excel stores every number as a
 /// double, so integers beyond this silently lose their low digits.
 const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0;
@@ -7048,8 +7067,14 @@ impl ConditionalFormat2ColorScale {
         self.inner = self.inner.clone().set_multi_range(range);
     }
 
-    fn set_stop_if_true(&mut self, enable: bool) {
+    /// Accepted for symmetry but has no effect: Excel has no "Stop If True"
+    /// for a color scale. Emits a UserWarning when enabled.
+    fn set_stop_if_true(&mut self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        if enable {
+            warn_stop_if_true_ignored(py, "a color scale")?;
+        }
         self.inner = self.inner.clone().set_stop_if_true(enable);
+        Ok(())
     }
 }
 
@@ -7112,8 +7137,14 @@ impl ConditionalFormat3ColorScale {
         self.inner = self.inner.clone().set_multi_range(range);
     }
 
-    fn set_stop_if_true(&mut self, enable: bool) {
+    /// Accepted for symmetry but has no effect: Excel has no "Stop If True"
+    /// for a color scale. Emits a UserWarning when enabled.
+    fn set_stop_if_true(&mut self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        if enable {
+            warn_stop_if_true_ignored(py, "a color scale")?;
+        }
         self.inner = self.inner.clone().set_stop_if_true(enable);
+        Ok(())
     }
 }
 
@@ -7211,8 +7242,14 @@ impl ConditionalFormatDataBar {
         self.inner = self.inner.clone().set_multi_range(range);
     }
 
-    fn set_stop_if_true(&mut self, enable: bool) {
+    /// Accepted for symmetry but has no effect: Excel has no "Stop If True"
+    /// for a data bar. Emits a UserWarning when enabled.
+    fn set_stop_if_true(&mut self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        if enable {
+            warn_stop_if_true_ignored(py, "a data bar")?;
+        }
         self.inner = self.inner.clone().set_stop_if_true(enable);
+        Ok(())
     }
 }
 
@@ -7384,8 +7421,14 @@ impl ConditionalFormatIconSet {
         self.inner = self.inner.clone().set_multi_range(range);
     }
 
-    fn set_stop_if_true(&mut self, enable: bool) {
+    /// Accepted for symmetry but has no effect: Excel has no "Stop If True"
+    /// for an icon set. Emits a UserWarning when enabled.
+    fn set_stop_if_true(&mut self, py: Python<'_>, enable: bool) -> PyResult<()> {
+        if enable {
+            warn_stop_if_true_ignored(py, "an icon set")?;
+        }
         self.inner = self.inner.clone().set_stop_if_true(enable);
+        Ok(())
     }
 }
 

@@ -126,7 +126,9 @@ def test_every_relative_link_in_the_docs_resolves():
             assert (ROOT / target).exists(), f"{doc} links to missing {target}"
 
 
-def test_icon_set_wording_matches_reality():
+def test_stop_if_true_wording_matches_reality():
+    """MIGRATION.md: not written for data bars, color scales or icon sets
+    (Excel has no such option), and calling it emits a UserWarning."""
     def written(icon):
         wb = Workbook()
         ws = wb.add_worksheet()
@@ -134,11 +136,10 @@ def test_icon_set_wording_matches_reality():
             ws.write(i, 0, i)
         c = ConditionalFormatIconSet()
         c.set_icon_type(icon)
-        c.set_stop_if_true(True)
+        with pytest.warns(UserWarning):
+            c.set_stop_if_true(True)
         ws.add_conditional_format(0, 0, 4, 0, c)
         return "stopIfTrue" in zipfile.ZipFile(io.BytesIO(wb.save_to_buffer())).read("xl/worksheets/sheet1.xml").decode()
-    # documented as "not written for any icon set" in 0.5.0; this xfails the
-    # moment upstream fixes it, which is the cue to update MIGRATION.md.
     assert not any(written(i) for i in ("three_traffic_lights", "three_arrows", "three_triangles", "five_boxes"))
 
 

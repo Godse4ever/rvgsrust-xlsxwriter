@@ -631,7 +631,8 @@ Rule-type strings for `set_minimum`/`set_maximum`/`set_midpoint` are
 `automatic`, `lowest`/`min`, `highest`/`max`, `number`, `percent`,
 `percentile`, `formula`. Values may be numbers, or strings when the type
 is `formula`. Every class also has `set_multi_range(range)` and
-`set_stop_if_true(enable)`.
+`set_stop_if_true(enable)` (not for data bars, color scales or icon sets: Excel has no
+"Stop If True" for those, so the call warns and writes nothing).
 
 Color scales and data bars have no `set_format()`: Excel renders those
 from the scale or bar definition itself rather than from a format record.
@@ -1211,7 +1212,7 @@ deliberate design win.
 
 ## Known limitations
 
-- **Icon sets ignore `set_stop_if_true()`.** `ConditionalFormatIconSet.set_stop_if_true(True)` is accepted but nothing is written, because `rust_xlsxwriter` 0.105 and 0.106 dropped it. The five classic icon sets (arrows, traffic lights, symbols, ...) wrote it in 0.3.6; the Excel-2010 sets (3 triangles, 3 stars, 5 boxes) never did. Other conditional format types are unaffected. This is an upstream bug, tracked in [MISSING.md](MISSING.md); it will be fixed when upstream fixes it.
+- **`set_stop_if_true()` does nothing on data bars, color scales and icon sets, and warns.** Excel itself has no "Stop If True" for these (Microsoft: the check box can't be selected for a rule that formats with a data bar, color scale or icon set), so `rust_xlsxwriter` 0.105+ never writes it for them and neither does this package. The call is accepted for symmetry and raises a `UserWarning` instead of failing silently. All other conditional format types support it. (0.3.x wrote it for the classic icon sets; Excel ignored it.)
 - **Pivot tables are built by Excel on open.** The computed pivot data isn't stored in the file, so previewers and libraries that don't refresh pivots show an empty one.
 - **Integers beyond 2**53 lose digits** (Excel stores numbers as 64-bit floats). A warning is raised; convert long IDs to strings if you need every digit.
 - **NaN / Infinity** written via `write()` or from Polars/Arrow float columns appear as the text `NAN` / `INF`, because Excel has no NaN. pandas NaN is written as a blank cell. Replace NaN with `None` first if you want blanks everywhere.
@@ -1244,10 +1245,6 @@ capability of the crate is exposed, with these deliberate differences:
 - Rust ownership helpers (`worksheets()`, `worksheet_from_name()`, `save()`
   vs `save_to_writer()`, ...) are replaced by the objects `add_worksheet()`
   returns and by `close(path)` / `save_to_buffer()`.
-
-One upstream bug is passed through rather than worked around: icon-set
-`set_stop_if_true()` is dropped by rust_xlsxwriter 0.105+ (see Known
-limitations).
 
 ## Performance TODO
 

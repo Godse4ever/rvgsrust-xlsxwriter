@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > Upgrading from 0.3.x? See [MIGRATION.md](MIGRATION.md) for every behaviour, signature and type change in one place.
 
+## [0.5.1]
+
+### Added
+- `set_stop_if_true(True)` on `ConditionalFormatDataBar`, `ConditionalFormat2ColorScale`, `ConditionalFormat3ColorScale` and `ConditionalFormatIconSet` now emits a `UserWarning`. Excel has no "Stop If True" option for these rule types, so nothing is ever written; the warning replaces a silent no-op.
+
+### Documentation
+- **Correction:** earlier notes (the 0.3.7 changelog entry, README, MISSING.md, MIGRATION.md, `llms.txt`, an xfail test) described the missing `stopIfTrue` on icon sets as an upstream bug and regression. It is not: rust_xlsxwriter removed it on purpose in 0.105 (commit 02a297e) because Excel doesn't support it, as Microsoft's documentation states and as verified against files created by Excel. Those notes and the test now say so.
+
 ## [0.5.0]
 
 Closes every remaining gap against rust_xlsxwriter 0.106.0, and corrects documentation that had gone stale. After this release the whole user-facing API of the crate is exposed (see MISSING.md for how upstream names map to Python).
@@ -83,8 +91,8 @@ Fixes from an audit for silent data corruption.
 - `set_print_first_page_number()` now writes `firstPageNumber` correctly, `set_first_tab()` is no longer off by one, and a failed `save` no longer truncates an existing file.
 - Many XML escaping, chart, header/footer and conditional-format fixes; see the rust_xlsxwriter changelog for 0.100-0.106.
 
-### Known issue
-- `ConditionalFormatIconSet.set_stop_if_true()` has no effect with rust_xlsxwriter 0.105+ (upstream regression, see MISSING.md).
+### Behaviour change
+- `ConditionalFormatIconSet.set_stop_if_true()` no longer writes `stopIfTrue` (rust_xlsxwriter 0.105+). This is intentional: Excel has no "Stop If True" for icon sets, data bars or color scales. (This entry originally called it an upstream regression; that was wrong. See 0.5.1.)
 
 ## [0.3.6]
 
