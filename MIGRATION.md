@@ -50,9 +50,8 @@ add_worksheet(constant_memory=True)    failed later, at write time   raises OSEr
   with an unusable temp dir                                          temp dir can't be used
 output size                            ZIP64 off                     ZIP64 on (+~20 bytes); sheets over
                                                                      4 GB now save instead of failing
-icon set .set_stop_if_true(True)       written for the classic       NOT written for any icon set
-                                       icon sets (arrows, traffic    (upstream regression, see below)
-                                       lights, symbols, ...)
+data bar / color scale / icon set   written for the classic       not written (Excel has no such
+  .set_stop_if_true(True)            icon sets, ignored by Excel   option); now emits a UserWarning
 ```
 
 **How to restore the old behaviour**
@@ -66,11 +65,13 @@ icon set .set_stop_if_true(True)       written for the classic       NOT written
   width with `set_column_width()` where layout must not move.
 - *NaN as text:* `ws.write(r, c, "NAN")` if you really wanted the text.
 
-**Icon sets / `stop_if_true`.** `rust_xlsxwriter` 0.105 and 0.106 accept
-`set_stop_if_true()` on icon sets but no longer write it. The five classic sets
-wrote it in 0.3.6; the Excel-2010 sets (3 triangles, 3 stars, 5 boxes) never
-did. If you depend on it, stay on 0.3.6 or post-process the XML; it will be
-fixed here once upstream fixes it.
+**`set_stop_if_true()` on data bars, color scales and icon sets.** Excel has no
+"Stop If True" option for these rule types (Microsoft: the check box can't be
+selected for them), so `rust_xlsxwriter` 0.105 deliberately stopped writing it;
+0.3.6 wrote it for the five classic icon sets, where Excel ignored it. Remove
+the call, or filter the warning if you must keep it:
+`warnings.filterwarnings("ignore", message=".*Stop If True.*")`. The other nine
+conditional-format types are unaffected and never warn.
 
 **Other upstream fixes that change the XML you get** (all from
 rust_xlsxwriter 0.100 - 0.106; your code needs no change): control characters

@@ -26,6 +26,6 @@ Import everything from `rvgsrust_xlsxwriter`. Version 0.5.0. Requires Python 3.9
 
 ## Known limitations
 
-- ConditionalFormatIconSet.set_stop_if_true() is ignored (upstream bug in rust_xlsxwriter 0.105+).
+- set_stop_if_true() is a no-op (with a UserWarning) on ConditionalFormatDataBar / 2ColorScale / 3ColorScale / IconSet: Excel has no "Stop If True" for those rule types. Don't use it there.
 - Pivot tables store no cached data; Excel builds them when the file is opened.
 - No reading/editing of existing files; no serde-style struct serialisation.

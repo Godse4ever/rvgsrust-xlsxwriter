@@ -383,3 +383,51 @@ def test_two_different_rules_on_one_range():
     finally:
         if os.path.exists(path):
             os.remove(path)
+
+
+from rvgsrust_xlsxwriter import (  # noqa: E402  (grouped with the tests that use them)
+    ConditionalFormat2ColorScale, ConditionalFormat3ColorScale, ConditionalFormatAverage,
+    ConditionalFormatBlank, ConditionalFormatCell, ConditionalFormatDataBar, ConditionalFormatDate,
+    ConditionalFormatDuplicate, ConditionalFormatError, ConditionalFormatFormula,
+    ConditionalFormatIconSet, ConditionalFormatText, ConditionalFormatTop,
+)
+
+# ---- "Stop If True": which rule types support it in Excel -------------------
+
+@pytest.mark.parametrize("make", [
+    ConditionalFormatCell, ConditionalFormatText, ConditionalFormatBlank, ConditionalFormatDuplicate,
+    ConditionalFormatError, ConditionalFormatFormula, ConditionalFormatAverage, ConditionalFormatTop,
+    ConditionalFormatDate,
+])
+def test_stop_if_true_does_not_warn_for_types_that_support_it(make):
+    import warnings
+    cf = make()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cf.set_stop_if_true(True)
+
+
+@pytest.mark.parametrize("make,kind", [
+    (ConditionalFormat2ColorScale, "color scale"), (ConditionalFormat3ColorScale, "color scale"),
+    (ConditionalFormatDataBar, "data bar"), (ConditionalFormatIconSet, "icon set"),
+])
+def test_stop_if_true_warns_and_writes_nothing_for_data_bars_scales_and_icon_sets(make, kind):
+    """Excel doesn't offer Stop If True for these (upstream removed it on
+    purpose in 0.105); a silent no-op would look like a bug in the caller."""
+    import io, zipfile
+    wb = Workbook()
+    ws = wb.add_worksheet()
+    for i in range(5):
+        ws.write(i, 0, i)
+    cf = make()
+    with pytest.warns(UserWarning, match=kind):
+        cf.set_stop_if_true(True)
+    ws.add_conditional_format(0, 0, 4, 0, cf)
+    assert "stopIfTrue" not in zipfile.ZipFile(io.BytesIO(wb.save_to_buffer())).read("xl/worksheets/sheet1.xml").decode()
+
+
+def test_stop_if_true_false_never_warns():
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ConditionalFormatIconSet().set_stop_if_true(False)
