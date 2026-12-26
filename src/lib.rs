@@ -784,6 +784,78 @@ fn warn_stop_if_true_ignored(py: Python<'_>, kind: &str) -> PyResult<()> {
     )
 }
 
+/// Turn a Rust panic that escaped rust_xlsxwriter into a normal, catchable
+/// Python exception. Left alone, PyO3 raises `PanicException`, which derives
+/// from BaseException: `except Exception` does not catch it, so one bad input
+/// (or a full disk during a streaming write) would unwind through user code.
+/// I/O failures surface as OSError; anything else as RuntimeError with the
+/// original message so it can be reported.
+fn panic_to_pyerr(payload: Box<dyn std::any::Any + Send>) -> PyErr {
+    let msg = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "unknown panic".to_string());
+    if msg.contains("Couldn't write to xml file")
+        || msg.contains("Couldn't write to")
+        || msg.contains("os error")
+        || msg.contains("Os {")
+    {
+        PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
+            "I/O error while writing the workbook (disk full or unwritable temp directory?): {msg}"
+        ))
+    } else {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "internal error in rust_xlsxwriter (this is a bug; please report it with the call that triggered it): {msg}"
+        ))
+    }
+}
+
+fn guard<T>(f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(payload) => Err(panic_to_pyerr(payload)),
+    }
+}
+
+/// Memory an area-proportional call needs. add_table() and merge_range()
+/// reserve every cell of the range up front (about 55 and 160 bytes per
+/// cell), so an enormous range doesn't fail with an exception: the
+/// allocation aborts the whole Python process. Warn when it gets heavy and
+/// refuse when it can only end in an abort or the OOM killer.
+fn check_area_cost(
+    py: Python<'_>,
+    what: &str,
+    rows: u64,
+    cols: u64,
+    bytes_per_cell: u64,
+) -> PyResult<()> {
+    const WARN_BYTES: u64 = 2 << 30;
+    const REFUSE_BYTES: u64 = 32 << 30;
+    let cells = rows.saturating_mul(cols);
+    let bytes = cells.saturating_mul(bytes_per_cell);
+    if bytes >= REFUSE_BYTES {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "{what} over {rows} rows x {cols} columns ({cells} cells) would need roughly {} GB of memory; \
+             refusing, because the allocation would abort the Python process. Use a smaller range.",
+            bytes >> 30
+        )));
+    }
+    if bytes >= WARN_BYTES {
+        let cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
+        PyErr::warn_bound(
+            py,
+            cls.as_any(),
+            &format!(
+                "{what} over {rows} rows x {cols} columns ({cells} cells) needs roughly {:.1} GB of memory.",
+                bytes as f64 / (1u64 << 30) as f64
+            ),
+            1,
+        )?;
+    }
+    Ok(())
+}
+
 /// Largest integer an f64 holds exactly. Excel stores every number as a
 /// double, so integers beyond this silently lose their low digits.
 const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0;
@@ -2173,246 +2245,7 @@ struct Worksheet {
 }
 
 impl Worksheet {
-    fn with_sheet<F, R>(&self, py: Python<'_>, f: F) -> PyResult<R>
-    where
-        F: FnOnce(&mut RustWorksheet) -> Result<R, rust_xlsxwriter::XlsxError>,
-    {
-        let wb_ref = self.workbook.borrow(py);
-        let mut wb = wb_ref
-            .inner
-            .try_borrow_mut()
-            .map_err(|_| reentrant_workbook_err())?;
-        let sheet = wb
-            .worksheet_from_index(self.index)
-            .map_err(xlsx_err_to_pyerr)?;
-        f(sheet).map_err(xlsx_err_to_pyerr)
-    }
-
-    // Call before writing to `row`. No-op unless constant_memory is set.
-    // Rejects a write to any row before the highest row already written,
-    // with a clear Python exception, instead of letting it through to
-    // rust_xlsxwriter's silent-corruption path. Advances the tracked
-    // high-water mark to `row` on success.
-    fn check_row_order(&self, row: u32) -> PyResult<()> {
-        if self.constant_memory {
-            let min_row = self.min_allowed_row.get();
-            if row < min_row {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Cannot write to row {row}: this worksheet was created with \
-                     constant_memory=True, which requires rows to be written in \
-                     non-decreasing order, and row {min_row} has already been \
-                     written. (rust_xlsxwriter itself does not raise an error for \
-                     this -- it would silently produce a corrupt or incomplete \
-                     .xlsx file instead -- so this check exists specifically to \
-                     catch it here.)"
-                )));
-            }
-            self.min_allowed_row.set(row);
-        }
-        Ok(())
-    }
-
-    // Same as check_row_order(), but for a call that's already known (by
-    // the caller) to touch rows up through `last_row_touched` in one go
-    // (write_column, merge_range, write_records, write_dataframe) --
-    // validates the starting row, then advances the high-water mark to
-    // the last row actually written instead of just the first, so a
-    // later out-of-order call is still caught correctly.
-    fn check_row_order_range(&self, first_row: u32, last_row_touched: u32) -> PyResult<()> {
-        self.check_row_order(first_row)?;
-        if self.constant_memory {
-            self.min_allowed_row.set(last_row_touched);
-        }
-        Ok(())
-    }
-
-    // Same first_row check as check_row_order(), but never advances the
-    // high-water mark. Used by group_rows()/group_rows_collapsed() as a
-    // defensive ordering guard: rejects grouping a row range that
-    // includes a row already written, on the general principle that
-    // retroactively modifying an already-flushed row's metadata isn't
-    // safe. (Verified separately, and documented on group_rows() itself,
-    // that constant_memory mode currently doesn't apply per-row grouping
-    // to the streamed output at all regardless of ordering -- this guard
-    // is not what that limitation is about; it protects against writing
-    // backwards, same category of hazard as check_row_order_range().)
-    // check_row_order_range() would be the wrong choice here: it
-    // advances the mark to the range's *last* row even though nothing
-    // has actually been written yet, which incorrectly blocks two real,
-    // legitimate patterns -- grouping a nested sub-range after its
-    // containing range (group_rows(0, 9) then group_rows(1, 5), the
-    // normal way nested outlines are built) and writing an earlier,
-    // not-yet-covered row after a grouping call for a later range. The
-    // mark should only advance when a row is actually consumed by a
-    // write, which check_row_order() (called separately, by
-    // write()/write_row()/etc) already handles.
-    fn check_row_order_readonly(&self, first_row: u32) -> PyResult<()> {
-        if self.constant_memory {
-            let min_row = self.min_allowed_row.get();
-            if first_row < min_row {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Cannot group row {first_row}: this worksheet was created with \
-                     constant_memory=True, and row {min_row} has already been \
-                     written. Grouping must happen before the rows it covers are \
-                     written."
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    // Raises the high-water mark after a write whose extent was not known
-    // in advance. write_dataframe() streams batches from the Arrow producer
-    // rather than collecting them, so the total row count is unavailable
-    // until the last batch has been consumed; it validates start_row up
-    // front with check_row_order() and then calls this at the end.
-    fn advance_row_mark(&self, row: u32) {
-        if self.constant_memory && row > self.min_allowed_row.get() {
-            self.min_allowed_row.set(row);
-        }
-    }
-}
-
-#[pymethods]
-impl Worksheet {
-    #[pyo3(signature = (row, col, value, format=None))]
-    fn write(
-        &self,
-        py: Python<'_>,
-        row: u32,
-        col: u16,
-        value: &Bound<'_, PyAny>,
-        format: Option<&Format>,
-    ) -> PyResult<()> {
-        let cv = classify(value)?;
-        self.check_row_order(row)?;
-        let fmt = format.map(|f| &f.inner);
-        self.with_sheet(py, |sheet| write_value(sheet, row, col, &cv, fmt))
-    }
-
-    #[pyo3(signature = (row, col, values, format=None))]
-    fn write_row(
-        &self,
-        py: Python<'_>,
-        row: u32,
-        col: u16,
-        values: &Bound<'_, PyList>,
-        format: Option<&Format>,
-    ) -> PyResult<()> {
-        self.check_row_order(row)?;
-        let fmt = format.map(|f| &f.inner);
-        let mut classified = Vec::with_capacity(values.len());
-        for v in values.iter() {
-            classified.push(classify(&v)?);
-        }
-        self.with_sheet(py, |sheet| {
-            for (i, cv) in classified.iter().enumerate() {
-                write_value(sheet, row, col + i as u16, cv, fmt)?;
-            }
-            Ok(())
-        })
-    }
-
-    #[pyo3(signature = (row, col, values, format=None))]
-    fn write_column(
-        &self,
-        py: Python<'_>,
-        row: u32,
-        col: u16,
-        values: &Bound<'_, PyList>,
-        format: Option<&Format>,
-    ) -> PyResult<()> {
-        let fmt = format.map(|f| &f.inner);
-        let mut classified = Vec::with_capacity(values.len());
-        for v in values.iter() {
-            classified.push(classify(&v)?);
-        }
-        if !classified.is_empty() {
-            let last_row = row + (classified.len() as u32 - 1);
-            self.check_row_order_range(row, last_row)?;
-        }
-        self.with_sheet(py, |sheet| {
-            for (i, cv) in classified.iter().enumerate() {
-                write_value(sheet, row + i as u32, col, cv, fmt)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Write a list of columns (each a list of values) starting at
-    /// (row, col): `columns[0]` goes down column `col`, `columns[1]` down
-    /// `col + 1`, and so on. The column-wise counterpart of write_rows().
-    #[pyo3(signature = (row, col, columns, format=None))]
-    fn write_columns(
-        &self,
-        py: Python<'_>,
-        row: u32,
-        col: u16,
-        columns: &Bound<'_, PyList>,
-        format: Option<&Format>,
-    ) -> PyResult<()> {
-        let fmt = format.map(|f| &f.inner);
-        let mut classified: Vec<Vec<CellValue>> = Vec::with_capacity(columns.len());
-        let mut max_len = 0usize;
-        for column in columns.iter() {
-            let column = column.downcast::<PyList>().map_err(|_| {
-                PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "write_columns() expects a list of lists (one list per column)",
-                )
-            })?;
-            let mut vals = Vec::with_capacity(column.len());
-            for v in column.iter() {
-                vals.push(classify(&v)?);
-            }
-            max_len = max_len.max(vals.len());
-            classified.push(vals);
-        }
-        if (col as usize) + classified.len().saturating_sub(1) > u16::MAX as usize {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "write_columns(): the columns run past the last worksheet column",
-            ));
-        }
-        if max_len > 0 {
-            self.check_row_order_range(row, row + (max_len as u32 - 1))?;
-        }
-        // Row-major order, not column by column: constant_memory and
-        // low_memory worksheets stream each row out as soon as a later one
-        // is started, and silently ignore (with only a stderr line) any
-        // write to a row that was already flushed. Walking the rows keeps
-        // every cell in a legal order in every mode.
-        self.with_sheet(py, |sheet| {
-            for i in 0..max_len {
-                for (c, vals) in classified.iter().enumerate() {
-                    if let Some(cv) = vals.get(i) {
-                        write_value(sheet, row + i as u32, col + c as u16, cv, fmt)?;
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
-
-    // write_rows() is a list-of-lists bulk write path. Unlike write_records()
-    // which takes list[dict] and does a Python hash lookup per cell, this
-    // takes list[list] and accesses values by position — zero hash lookups.
-    // For bulk data from CSV readers, DB cursors, or any positional source,
-    // this is faster than write_records().
-    //
-    // Classify and write are interleaved in a single pass, same as
-    // write_records(): borrow the worksheet once, then for each row read
-    // its values and write them immediately, rather than classifying the
-    // entire dataset into a Vec<Vec<CellValue>> before writing anything.
-    // An earlier version did the two-pass version -- it reads as a
-    // deliberate "separate Python calls from the I/O path" optimization,
-    // but it isn't one: it holds the whole dataset in memory twice (as
-    // Python objects, then again as classified Rust values) for no
-    // corresponding speed benefit, which write_records()'s own comment
-    // already argues against for exactly this reason. Fixed to match.
-    //
-    // write_header=True writes the first row with header_format (matching
-    // write_records() API). Default is write_header=False.
-    #[pyo3(signature = (start_row, start_col, rows, format=None, header_format=None, write_header=false))]
-    fn write_rows(
+    fn write_rows_impl(
         &self,
         py: Python<'_>,
         start_row: u32,
@@ -2471,22 +2304,7 @@ impl Worksheet {
         Ok(())
     }
 
-    // Writes an entire list-of-dicts dataset in a single Python->Rust
-    // call, instead of one call per row or per cell. This exists
-    // specifically to remove the FFI-crossing bottleneck: benchmarking
-    // showed per-cell write() making 500,000 individual PyO3 calls for
-    // a 100k-row x 5-col sheet, where write_records() makes exactly
-    // one. All Python object access here (dict lookups, key
-    // extraction) happens natively against the passed-in PyList/PyDict
-    // without re-entering Python bytecode, so cost scales with data
-    // size, not with how many times Python and Rust hand control back
-    // and forth.
-    //
-    // `headers` controls column order and which keys are pulled from
-    // each record; if omitted, it's taken from the first record's
-    // keys (insertion order, matching Python dict semantics).
-    #[pyo3(signature = (start_row, start_col, records, headers=None, format=None, header_format=None, write_header=true))]
-    fn write_records(
+    fn write_records_impl(
         &self,
         py: Python<'_>,
         start_row: u32,
@@ -2604,26 +2422,7 @@ impl Worksheet {
         Ok(())
     }
 
-    // Zero-copy bulk write from a Polars/Pandas/PyArrow object, via the
-    // Arrow PyCapsule Interface. Unlike write_records(), which still
-    // does a PyO3 extract() per cell, this reads directly from Arrow's
-    // native columnar buffers -- no Python object is touched once the
-    // initial __arrow_c_stream__() call hands over the data. See
-    // SUPPORTED_ARROW_TYPES for the column types accepted; date and
-    // timestamp columns get a date number format applied automatically
-    // so they render as dates rather than as raw serial numbers.
-    //
-    // column_formats (dict[str, Format], keyed by column name) merges a
-    // per-column format into every cell of that column as it's written,
-    // rather than being applied afterward via set_column_format(), which
-    // would lose to a cell's own number format under OOXML precedence
-    // rules -- the exact bug this parameter exists to avoid. Merging
-    // happens once per column before the batch loop starts (see
-    // col_fmts_owned below), not per cell, so it doesn't touch the fast
-    // path's per-cell cost. Unknown column names raise ValueError before
-    // any row is written.
-    #[pyo3(signature = (start_row, start_col, data, header_format=None, write_header=true, column_formats=None))]
-    fn write_dataframe(
+    fn write_dataframe_impl(
         &self,
         py: Python<'_>,
         start_row: u32,
@@ -2920,6 +2719,350 @@ impl Worksheet {
         self.advance_row_mark(row_cursor.saturating_sub(1));
 
         Ok(())
+    }
+
+    fn with_sheet<F, R>(&self, py: Python<'_>, f: F) -> PyResult<R>
+    where
+        F: FnOnce(&mut RustWorksheet) -> Result<R, rust_xlsxwriter::XlsxError>,
+    {
+        let wb_ref = self.workbook.borrow(py);
+        let mut wb = wb_ref
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?;
+        let sheet = wb
+            .worksheet_from_index(self.index)
+            .map_err(xlsx_err_to_pyerr)?;
+        guard(|| f(sheet).map_err(xlsx_err_to_pyerr))
+    }
+
+    // Call before writing to `row`. No-op unless constant_memory is set.
+    // Rejects a write to any row before the highest row already written,
+    // with a clear Python exception, instead of letting it through to
+    // rust_xlsxwriter's silent-corruption path. Advances the tracked
+    // high-water mark to `row` on success.
+    fn check_row_order(&self, row: u32) -> PyResult<()> {
+        if self.constant_memory {
+            let min_row = self.min_allowed_row.get();
+            if row < min_row {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "Cannot write to row {row}: this worksheet was created with \
+                     constant_memory=True, which requires rows to be written in \
+                     non-decreasing order, and row {min_row} has already been \
+                     written. (rust_xlsxwriter itself does not raise an error for \
+                     this -- it would silently produce a corrupt or incomplete \
+                     .xlsx file instead -- so this check exists specifically to \
+                     catch it here.)"
+                )));
+            }
+            self.min_allowed_row.set(row);
+        }
+        Ok(())
+    }
+
+    // Same as check_row_order(), but for a call that's already known (by
+    // the caller) to touch rows up through `last_row_touched` in one go
+    // (write_column, merge_range, write_records, write_dataframe) --
+    // validates the starting row, then advances the high-water mark to
+    // the last row actually written instead of just the first, so a
+    // later out-of-order call is still caught correctly.
+    fn check_row_order_range(&self, first_row: u32, last_row_touched: u32) -> PyResult<()> {
+        self.check_row_order(first_row)?;
+        if self.constant_memory {
+            self.min_allowed_row.set(last_row_touched);
+        }
+        Ok(())
+    }
+
+    // Same first_row check as check_row_order(), but never advances the
+    // high-water mark. Used by group_rows()/group_rows_collapsed() as a
+    // defensive ordering guard: rejects grouping a row range that
+    // includes a row already written, on the general principle that
+    // retroactively modifying an already-flushed row's metadata isn't
+    // safe. (Verified separately, and documented on group_rows() itself,
+    // that constant_memory mode currently doesn't apply per-row grouping
+    // to the streamed output at all regardless of ordering -- this guard
+    // is not what that limitation is about; it protects against writing
+    // backwards, same category of hazard as check_row_order_range().)
+    // check_row_order_range() would be the wrong choice here: it
+    // advances the mark to the range's *last* row even though nothing
+    // has actually been written yet, which incorrectly blocks two real,
+    // legitimate patterns -- grouping a nested sub-range after its
+    // containing range (group_rows(0, 9) then group_rows(1, 5), the
+    // normal way nested outlines are built) and writing an earlier,
+    // not-yet-covered row after a grouping call for a later range. The
+    // mark should only advance when a row is actually consumed by a
+    // write, which check_row_order() (called separately, by
+    // write()/write_row()/etc) already handles.
+    fn check_row_order_readonly(&self, first_row: u32) -> PyResult<()> {
+        if self.constant_memory {
+            let min_row = self.min_allowed_row.get();
+            if first_row < min_row {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "Cannot group row {first_row}: this worksheet was created with \
+                     constant_memory=True, and row {min_row} has already been \
+                     written. Grouping must happen before the rows it covers are \
+                     written."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // Raises the high-water mark after a write whose extent was not known
+    // in advance. write_dataframe() streams batches from the Arrow producer
+    // rather than collecting them, so the total row count is unavailable
+    // until the last batch has been consumed; it validates start_row up
+    // front with check_row_order() and then calls this at the end.
+    fn advance_row_mark(&self, row: u32) {
+        if self.constant_memory && row > self.min_allowed_row.get() {
+            self.min_allowed_row.set(row);
+        }
+    }
+}
+
+#[pymethods]
+impl Worksheet {
+    #[pyo3(signature = (row, col, value, format=None))]
+    fn write(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        value: &Bound<'_, PyAny>,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        let cv = classify(value)?;
+        self.check_row_order(row)?;
+        let fmt = format.map(|f| &f.inner);
+        self.with_sheet(py, |sheet| write_value(sheet, row, col, &cv, fmt))
+    }
+
+    #[pyo3(signature = (row, col, values, format=None))]
+    fn write_row(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        values: &Bound<'_, PyList>,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        self.check_row_order(row)?;
+        let fmt = format.map(|f| &f.inner);
+        let mut classified = Vec::with_capacity(values.len());
+        for v in values.iter() {
+            classified.push(classify(&v)?);
+        }
+        self.with_sheet(py, |sheet| {
+            for (i, cv) in classified.iter().enumerate() {
+                write_value(sheet, row, col + i as u16, cv, fmt)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[pyo3(signature = (row, col, values, format=None))]
+    fn write_column(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        values: &Bound<'_, PyList>,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        let fmt = format.map(|f| &f.inner);
+        let mut classified = Vec::with_capacity(values.len());
+        for v in values.iter() {
+            classified.push(classify(&v)?);
+        }
+        if !classified.is_empty() {
+            let last_row = row + (classified.len() as u32 - 1);
+            self.check_row_order_range(row, last_row)?;
+        }
+        self.with_sheet(py, |sheet| {
+            for (i, cv) in classified.iter().enumerate() {
+                write_value(sheet, row + i as u32, col, cv, fmt)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Write a list of columns (each a list of values) starting at
+    /// (row, col): `columns[0]` goes down column `col`, `columns[1]` down
+    /// `col + 1`, and so on. The column-wise counterpart of write_rows().
+    #[pyo3(signature = (row, col, columns, format=None))]
+    fn write_columns(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        columns: &Bound<'_, PyList>,
+        format: Option<&Format>,
+    ) -> PyResult<()> {
+        let fmt = format.map(|f| &f.inner);
+        let mut classified: Vec<Vec<CellValue>> = Vec::with_capacity(columns.len());
+        let mut max_len = 0usize;
+        for column in columns.iter() {
+            let column = column.downcast::<PyList>().map_err(|_| {
+                PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "write_columns() expects a list of lists (one list per column)",
+                )
+            })?;
+            let mut vals = Vec::with_capacity(column.len());
+            for v in column.iter() {
+                vals.push(classify(&v)?);
+            }
+            max_len = max_len.max(vals.len());
+            classified.push(vals);
+        }
+        if (col as usize) + classified.len().saturating_sub(1) > u16::MAX as usize {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "write_columns(): the columns run past the last worksheet column",
+            ));
+        }
+        if max_len > 0 {
+            self.check_row_order_range(row, row + (max_len as u32 - 1))?;
+        }
+        // Row-major order, not column by column: constant_memory and
+        // low_memory worksheets stream each row out as soon as a later one
+        // is started, and silently ignore (with only a stderr line) any
+        // write to a row that was already flushed. Walking the rows keeps
+        // every cell in a legal order in every mode.
+        self.with_sheet(py, |sheet| {
+            for i in 0..max_len {
+                for (c, vals) in classified.iter().enumerate() {
+                    if let Some(cv) = vals.get(i) {
+                        write_value(sheet, row + i as u32, col + c as u16, cv, fmt)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // write_rows() is a list-of-lists bulk write path. Unlike write_records()
+    // which takes list[dict] and does a Python hash lookup per cell, this
+    // takes list[list] and accesses values by position — zero hash lookups.
+    // For bulk data from CSV readers, DB cursors, or any positional source,
+    // this is faster than write_records().
+    //
+    // Classify and write are interleaved in a single pass, same as
+    // write_records(): borrow the worksheet once, then for each row read
+    // its values and write them immediately, rather than classifying the
+    // entire dataset into a Vec<Vec<CellValue>> before writing anything.
+    // An earlier version did the two-pass version -- it reads as a
+    // deliberate "separate Python calls from the I/O path" optimization,
+    // but it isn't one: it holds the whole dataset in memory twice (as
+    // Python objects, then again as classified Rust values) for no
+    // corresponding speed benefit, which write_records()'s own comment
+    // already argues against for exactly this reason. Fixed to match.
+    //
+    // write_header=True writes the first row with header_format (matching
+    // write_records() API). Default is write_header=False.
+    #[pyo3(signature = (start_row, start_col, rows, format=None, header_format=None, write_header=false))]
+    fn write_rows(
+        &self,
+        py: Python<'_>,
+        start_row: u32,
+        start_col: u16,
+        rows: &Bound<'_, PyList>,
+        format: Option<&Format>,
+        header_format: Option<&Format>,
+        write_header: bool,
+    ) -> PyResult<()> {
+        guard(|| {
+            self.write_rows_impl(
+                py,
+                start_row,
+                start_col,
+                rows,
+                format,
+                header_format,
+                write_header,
+            )
+        })
+    }
+
+    // Writes an entire list-of-dicts dataset in a single Python->Rust
+    // call, instead of one call per row or per cell. This exists
+    // specifically to remove the FFI-crossing bottleneck: benchmarking
+    // showed per-cell write() making 500,000 individual PyO3 calls for
+    // a 100k-row x 5-col sheet, where write_records() makes exactly
+    // one. All Python object access here (dict lookups, key
+    // extraction) happens natively against the passed-in PyList/PyDict
+    // without re-entering Python bytecode, so cost scales with data
+    // size, not with how many times Python and Rust hand control back
+    // and forth.
+    //
+    // `headers` controls column order and which keys are pulled from
+    // each record; if omitted, it's taken from the first record's
+    // keys (insertion order, matching Python dict semantics).
+    #[pyo3(signature = (start_row, start_col, records, headers=None, format=None, header_format=None, write_header=true))]
+    fn write_records(
+        &self,
+        py: Python<'_>,
+        start_row: u32,
+        start_col: u16,
+        records: &Bound<'_, PyList>,
+        headers: Option<Vec<String>>,
+        format: Option<&Format>,
+        header_format: Option<&Format>,
+        write_header: bool,
+    ) -> PyResult<()> {
+        guard(|| {
+            self.write_records_impl(
+                py,
+                start_row,
+                start_col,
+                records,
+                headers,
+                format,
+                header_format,
+                write_header,
+            )
+        })
+    }
+
+    // Zero-copy bulk write from a Polars/Pandas/PyArrow object, via the
+    // Arrow PyCapsule Interface. Unlike write_records(), which still
+    // does a PyO3 extract() per cell, this reads directly from Arrow's
+    // native columnar buffers -- no Python object is touched once the
+    // initial __arrow_c_stream__() call hands over the data. See
+    // SUPPORTED_ARROW_TYPES for the column types accepted; date and
+    // timestamp columns get a date number format applied automatically
+    // so they render as dates rather than as raw serial numbers.
+    //
+    // column_formats (dict[str, Format], keyed by column name) merges a
+    // per-column format into every cell of that column as it's written,
+    // rather than being applied afterward via set_column_format(), which
+    // would lose to a cell's own number format under OOXML precedence
+    // rules -- the exact bug this parameter exists to avoid. Merging
+    // happens once per column before the batch loop starts (see
+    // col_fmts_owned below), not per cell, so it doesn't touch the fast
+    // path's per-cell cost. Unknown column names raise ValueError before
+    // any row is written.
+    #[pyo3(signature = (start_row, start_col, data, header_format=None, write_header=true, column_formats=None))]
+    fn write_dataframe(
+        &self,
+        py: Python<'_>,
+        start_row: u32,
+        start_col: u16,
+        data: &Bound<'_, PyAny>,
+        header_format: Option<&Format>,
+        write_header: bool,
+        column_formats: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        guard(|| {
+            self.write_dataframe_impl(
+                py,
+                start_row,
+                start_col,
+                data,
+                header_format,
+                write_header,
+                column_formats,
+            )
+        })
     }
 
     // Applies a conditional formatting rule to a cell range. Accepts any
@@ -3481,6 +3624,9 @@ impl Worksheet {
 
     // Horizontal page breaks, given as the row numbers to break above.
     fn set_page_breaks(&self, py: Python<'_>, breaks: Vec<u32>) -> PyResult<()> {
+        // Upstream strips 0 (a break "above row 0" is meaningless) and then
+        // unwraps the last element, so [0] -- all zeros -- used to panic.
+        let breaks: Vec<u32> = breaks.into_iter().filter(|b| *b != 0).collect();
         self.with_sheet(py, |sheet| {
             sheet.set_page_breaks(&breaks)?;
             Ok(())
@@ -3490,6 +3636,7 @@ impl Worksheet {
     // Vertical page breaks. Note upstream takes u32 column numbers here,
     // not the u16 used elsewhere.
     fn set_vertical_page_breaks(&self, py: Python<'_>, breaks: Vec<u32>) -> PyResult<()> {
+        let breaks: Vec<u32> = breaks.into_iter().filter(|b| *b != 0).collect();
         self.with_sheet(py, |sheet| {
             sheet.set_vertical_page_breaks(&breaks)?;
             Ok(())
@@ -3569,6 +3716,13 @@ impl Worksheet {
     ) -> PyResult<()> {
         let cv = classify(value)?;
         self.check_row_order_range(first_row, last_row)?;
+        check_area_cost(
+            py,
+            "merge_range()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            160,
+        )?;
         let default_fmt = RustFormat::new();
         let fmt: &RustFormat = format.map(|f| &f.inner).unwrap_or(&default_fmt);
         self.with_sheet(py, |sheet| {
@@ -3880,6 +4034,13 @@ impl Worksheet {
         format: Option<&Format>,
     ) -> PyResult<()> {
         self.check_row_order(first_row)?;
+        check_area_cost(
+            py,
+            "write_array_formula()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            150,
+        )?;
         self.with_sheet(py, |sheet| {
             match format {
                 Some(f) => sheet.write_array_formula_with_format(
@@ -3906,6 +4067,13 @@ impl Worksheet {
         format: Option<&Format>,
     ) -> PyResult<()> {
         self.check_row_order(first_row)?;
+        check_area_cost(
+            py,
+            "write_dynamic_array_formula()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            150,
+        )?;
         self.with_sheet(py, |sheet| {
             match format {
                 Some(f) => sheet.write_dynamic_array_formula_with_format(
@@ -4637,6 +4805,13 @@ impl Worksheet {
         // add_table() anchored above the current high-water mark would be
         // accepted here and quietly produce a damaged .xlsx.
         self.check_row_order_range(first_row, last_row)?;
+        check_area_cost(
+            py,
+            "add_table()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            55,
+        )?;
         let t = table.inner.clone();
         self.with_sheet(py, |sheet| {
             sheet
@@ -4884,7 +5059,10 @@ impl Workbook {
         // open the file as a zip).
         let workbook: &mut RustWorkbook = &mut guard;
         let buf: Vec<u8> = py
-            .allow_threads(move || workbook.save_to_buffer())
+            .allow_threads(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workbook.save_to_buffer()))
+            })
+            .map_err(panic_to_pyerr)?
             .map_err(xlsx_err_to_pyerr)?;
         let buf = patch_row_heights(buf, &self.exact_row_heights.borrow())?;
         std::fs::write(path, buf).map_err(|e| {
@@ -4913,7 +5091,10 @@ impl Workbook {
             .map_err(|_| reentrant_workbook_err())?;
         let workbook: &mut RustWorkbook = &mut guard;
         let buf: Vec<u8> = py
-            .allow_threads(move || workbook.save_to_buffer())
+            .allow_threads(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workbook.save_to_buffer()))
+            })
+            .map_err(panic_to_pyerr)?
             .map_err(xlsx_err_to_pyerr)?;
         let buf = patch_row_heights(buf, &self.exact_row_heights.borrow())?;
         Ok(PyBytes::new_bound(py, &buf).unbind())
@@ -10234,8 +10415,18 @@ impl PivotTable {
     }
 }
 
+/// Test hook (private; not part of the public API): panics inside the same
+/// guard every worksheet call goes through, so the panic-to-exception
+/// mapping can be tested without needing a real upstream bug.
+#[pyfunction]
+fn _trigger_panic(message: &str) -> PyResult<()> {
+    let message = message.to_string();
+    guard(move || -> PyResult<()> { panic!("{}", message) })
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(_trigger_panic, m)?)?;
     m.add_class::<Workbook>()?;
     m.add_class::<Worksheet>()?;
     m.add_class::<Format>()?;

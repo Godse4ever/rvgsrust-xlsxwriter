@@ -1,6 +1,6 @@
 [package]
 name = "rvgsrust-xlsxwriter"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -151,7 +151,7 @@ rust_xlsxwriter = { version = "0.106.0", features = ["zmij", "constant_memory", 
 # feature, which requires pyo3 ^0.23 and would conflict with the pyo3
 # 0.22 pinned above -- reads the PyCapsule directly instead via pyo3's
 # own PyCapsule type. See src/lib.rs's record_batches_from_arrow().
-arrow = { version = "54.0", features = ["ffi"] }
+arrow = { version = "58.4.1", default-features = false, features = ["ffi"] }
 
 [profile.release]
 # Aggressive optimization for maximum performance.

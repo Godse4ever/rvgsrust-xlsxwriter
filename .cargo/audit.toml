@@ -1,0 +1,9 @@
+# Read by `cargo audit` and by the `rustsec/audit-check` action in
+# .github/workflows/audit.yml. An advisory is ignored here only when this
+# crate cannot reach the affected code; tests/test_repo_hygiene.py re-checks
+# that claim, so an ignore cannot silently outlive its reason.
+[advisories]
+ignore = [
+    "RUSTSEC-2025-0020",  # pyo3 0.22: PyString::from_object forwarded a &str without a NUL check. This crate never calls it.
+    "RUSTSEC-2026-0177",  # pyo3 0.22: PyCFunction::new_closure lacks a Sync bound. This crate never creates closures as Python functions.
+]

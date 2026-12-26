@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > Upgrading from 0.3.x? See [MIGRATION.md](MIGRATION.md) for every behaviour, signature and type change in one place.
 
+## [0.5.2]
+
+Found by a second audit: fuzzing every public method with adversarial arguments, a dependency-advisory check, and a review of the packaging and workflows.
+
+### Fixed
+- **A hard process abort.** `add_table()`, `merge_range()`, `write_array_formula()` and `write_dynamic_array_formula()` reserve every cell of their range up front (about 55, 160 and 150 bytes per cell). A range such as a whole column block asked for gigabytes at once and killed the Python process (`SIGABRT`, no exception) or hung. Estimated memory of 32 GB or more is now refused with a `ValueError` naming the size; 2 GB or more emits a `UserWarning`. Conditional formats, validations and autofilters are constant-time and unaffected.
+- **A panic from upstream.** `set_page_breaks([0])` / `set_vertical_page_breaks([0])` (only zeros) panicked inside rust_xlsxwriter. Zeros are now dropped before the call, as upstream intends.
+- **Panics are now ordinary exceptions.** A Rust panic used to surface as `pyo3_runtime.PanicException`, which derives from `BaseException`, so `except Exception` did not catch it. Panics in worksheet calls, the bulk writers (`write_rows`, `write_records`, `write_dataframe`) and saving are now `OSError` for I/O failures (for example a full disk during a streaming write) and `RuntimeError` otherwise.
+- A stray 5 KB Excel file named `x` had been committed to the repository root (it shipped in the source distribution). Removed; tests now run in a scratch directory and a test fails if a stray workbook is ever tracked again.
+
+### Changed
+- **Dependencies:** `arrow` 54 -> 58 (fixes RUSTSEC-2026-0442, an out-of-bounds read on run-end-encoded arrays; this package already rejected such columns during schema validation), with `arrow`'s unused default features (CSV, JSON, IPC) disabled. That removes 16 crates including `serde_json` (three advisories) and shrinks the build. The 9.45M-cell DataFrame benchmark is about 25% faster (8.2s -> 6.2s).
+- CI runs with read-only `GITHUB_TOKEN` permissions by default.
+
+### Added
+- A weekly RustSec dependency audit (`.github/workflows/audit.yml`, `.cargo/audit.toml`) and Dependabot for Cargo and GitHub Actions. Two `pyo3` advisories are explicitly ignored because this crate never calls the affected functions; a test re-checks that.
+
+### Known / deferred
+- `pyo3` is still 0.22. Moving to a release that fixes RUSTSEC-2025-0020 and RUSTSEC-2026-0177 (>= 0.29) requires making `Workbook` and `Worksheet` thread-safe (`Send + Sync`), which is a redesign of how they hold state, so it is deliberately a separate change.
+
 ## [0.5.1]
 
 ### Added

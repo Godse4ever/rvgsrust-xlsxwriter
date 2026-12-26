@@ -52,6 +52,11 @@ output size                            ZIP64 off                     ZIP64 on (+
                                                                      4 GB now save instead of failing
 data bar / color scale / icon set   written for the classic       not written (Excel has no such
   .set_stop_if_true(True)            icon sets, ignored by Excel   option); now emits a UserWarning
+add_table / merge_range / array formula  process abort (SIGABRT) or      ValueError ("... GB of memory") at
+  over an absurdly large range            hang                          >= 32 GB estimated; UserWarning >= 2 GB
+Rust panic inside a worksheet call or     pyo3_runtime.PanicException   RuntimeError (internal error) or
+  while saving                            (a BaseException)             OSError (I/O such as disk full)
+set_page_breaks([0])                      PanicException                no-op (zeros are ignored)
 ```
 
 **How to restore the old behaviour**

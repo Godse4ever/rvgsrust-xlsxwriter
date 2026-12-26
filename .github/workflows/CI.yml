@@ -7,6 +7,13 @@ on:
   pull_request:
     branches: [ main ]
 
+# Least privilege by default. Without this block every job inherits the
+# repository's default GITHUB_TOKEN permissions, which can be read/write.
+# The two jobs that need more (publish: OIDC for PyPI; github-release:
+# contents: write) declare it themselves.
+permissions:
+  contents: read
+
 jobs:
   # Lint runs once on Linux rather than once per matrix entry: clippy and
   # rustfmt results do not vary by OS or Python version, so repeating them
