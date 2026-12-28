@@ -280,8 +280,10 @@ class Worksheet:
         self, start_row: int, start_col: int, data: Any,
         header_format: Optional[Format] = None, write_header: bool = True,
         column_formats: Optional[dict[str, Format]] = None,
+        index: Optional[bool] = None,
     ) -> None:
-        """Zero-copy Arrow path. `data` must expose __arrow_c_stream__
+        """Zero-copy Arrow path. index (pandas only): None writes named index levels
+        as columns and drops unnamed ones, True writes every level, False drops all. `data` must expose __arrow_c_stream__
         (pandas 2.x+, polars via .to_arrow(), pyarrow.Table/RecordBatchReader).
 
         column_formats merges a per-column format into every cell as

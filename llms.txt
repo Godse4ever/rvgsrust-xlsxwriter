@@ -14,7 +14,9 @@ Import everything from `rvgsrust_xlsxwriter`. Version 0.5.0. Requires Python 3.9
 - `constant_memory=True` / `low_memory=True` worksheets need rows written in order.
 - Save with `wb.close("file.xlsx")` or `wb.save_to_buffer()` (bytes).
 - Integers beyond 2**53 lose digits in Excel; the library warns. Convert long IDs to str.
-- NaN written via write() or from Polars/Arrow floats becomes the text "NAN"; pandas NaN, pd.NA, NaT are blank. datetime.time and timedelta are real Excel numbers.
+- NaN / pd.NA / NaT / null are empty cells everywhere; +/-inf is the Excel error #NUM!. ws.set_nan_value()/set_infinity_value()/set_neg_infinity_value() choose text instead and always win. datetime.time and timedelta are real Excel numbers.
+- DataFrame columns: ints, floats, decimal, strings, categorical (decoded), bool, date, time, timestamp, duration and null are supported. Binary/list/struct/map/interval/union raise TypeError before anything is written.
+- pandas index: write_dataframe(..., index=None|True|False). Default writes named index levels only; a RangeIndex is never written.
 
 ## Docs
 

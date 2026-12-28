@@ -1,8 +1,9 @@
 use arrow::array::{
-    Array, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, Int8Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
 };
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
@@ -20,6 +21,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
 
 // ============================================
 // ERROR HELPER
@@ -884,8 +886,11 @@ const EXCEL_UNIX_EPOCH_DAYS: f64 = 25569.0;
 // paths (per-column schema check and resolve_arrow_column's fallback)
 // can't drift apart as coverage grows.
 const SUPPORTED_ARROW_TYPES: &str = "supported: int8/16/32/64, uint8/16/32/64, \
-     float32/64, string/utf8, large_utf8, utf8view, bool, date32, date64, \
-     timestamp[s|ms|us|ns]";
+     float16/32/64, decimal128/256, string/utf8, large_utf8, utf8view, \
+     categorical/dictionary (of any supported type), bool, null, date32, date64, \
+     time32/time64, timestamp[s|ms|us|ns], duration[s|ms|us|ns]. Binary, list, \
+     struct, map, interval and union columns have no Excel representation: \
+     convert them (for example to strings) first";
 
 fn classify(value: &Bound<'_, PyAny>) -> PyResult<CellValue<'static>> {
     if value.is_none() {
@@ -993,14 +998,50 @@ fn classify_special(value: &Bound<'_, PyAny>) -> PyResult<Option<CellValue<'stat
 // rust_xlsxwriter 0.75 exposes separate `write_x` (unformatted) and
 // `write_x_with_format` methods rather than an `Option<&Format>`
 // parameter, so we branch once here instead of at every call site.
+/// Which non-finite kind a value is, as a bit for Worksheet::nonfinite.
+fn nonfinite_bit(n: f64) -> u8 {
+    if n.is_nan() {
+        NF_NAN
+    } else if n > 0.0 {
+        NF_INF
+    } else {
+        NF_NEG_INF
+    }
+}
+const NF_NAN: u8 = 1;
+const NF_INF: u8 = 2;
+const NF_NEG_INF: u8 = 4;
+
 fn write_value(
     sheet: &mut RustWorksheet,
     row: u32,
     col: u16,
     cv: &CellValue<'_>,
     fmt: Option<&RustFormat>,
+    nf: u8,
 ) -> Result<(), rust_xlsxwriter::XlsxError> {
     match (cv, fmt) {
+        // Excel stores neither NaN nor infinity. Unless the user chose their
+        // own text with set_nan_value()/set_infinity_value()/
+        // set_neg_infinity_value() (then upstream writes that text, as
+        // before), NaN -- which means "missing" -- is an empty cell, as
+        // pandas writes it, and +/-Infinity is Excel's #NUM! error: visible
+        // and numeric-typed, instead of the text "INF" in a number column.
+        (CellValue::Num(n), f) if !n.is_finite() && nf & nonfinite_bit(*n) == 0 => {
+            if n.is_nan() {
+                match f {
+                    Some(f) => sheet.write_blank(row, col, f).map(|_| ()),
+                    None => Ok(()),
+                }
+            } else {
+                match f {
+                    Some(f) => sheet.write_formula_with_format(row, col, "SQRT(-1)", f)?,
+                    None => sheet.write_formula(row, col, "SQRT(-1)")?,
+                };
+                sheet.set_formula_result(row, col, "#NUM!");
+                Ok(())
+            }
+        }
         (CellValue::Blank, Some(f)) => sheet.write_blank(row, col, f).map(|_| ()),
         (CellValue::Blank, None) => Ok(()), // nothing meaningful to write without a format
         (CellValue::Str(s), Some(f)) => sheet
@@ -1096,6 +1137,7 @@ fn merge_value(
     last_col: u16,
     cv: &CellValue<'_>,
     fmt: &RustFormat,
+    nf: u8,
 ) -> Result<(), rust_xlsxwriter::XlsxError> {
     // merge_range() itself only accepts a plain &str -- confirmed this
     // is still true as of rust_xlsxwriter 0.95.0 (checked the actual
@@ -1109,7 +1151,7 @@ fn merge_value(
     // SUM() over a merged numeric range still works, instead of every
     // merged value silently becoming text.
     sheet.merge_range(first_row, first_col, last_row, last_col, "", fmt)?;
-    write_value(sheet, first_row, first_col, cv, Some(fmt))
+    write_value(sheet, first_row, first_col, cv, Some(fmt), nf)
 }
 
 // ============================================
@@ -1214,6 +1256,123 @@ enum ArrowColumn<'a> {
     TimestampMillisecond(&'a TimestampMillisecondArray),
     TimestampMicrosecond(&'a TimestampMicrosecondArray),
     TimestampNanosecond(&'a TimestampNanosecondArray),
+}
+
+// Column types the fast path doesn't read directly are normalised first:
+// categorical/dictionary columns are decoded to their values, decimals become
+// numbers, null columns become empty, float16 widens to float32, and times
+// and durations become Excel's fraction-of-a-day numbers (with an hh:mm:ss /
+// [h]:mm:ss default format, like dates get theirs).
+enum Norm {
+    Keep,
+    Cast(ArrowDataType),
+    // Value in `units`, divided by units-per-day, shown as hh:mm:ss
+    TimeDays(f64),
+    // Same arithmetic, shown as [h]:mm:ss so 30 hours doesn't wrap to 06:00
+    DurationDays(f64),
+}
+
+/// Default number format for a column kind (see plan_column).
+fn default_num_format(kind: u8) -> Option<&'static str> {
+    match kind {
+        1 => Some("yyyy-mm-dd"),
+        2 => Some("yyyy-mm-dd hh:mm:ss"),
+        3 => Some("hh:mm:ss"),
+        4 => Some("[h]:mm:ss"),
+        _ => None,
+    }
+}
+
+/// Apply the `index` policy to a pandas DataFrame (see
+/// dataframe._pandas_for_arrow); anything else passes through unchanged.
+fn prepare_index<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    index: Option<bool>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let module: String = data
+        .get_type()
+        .getattr("__module__")
+        .and_then(|m| m.extract())
+        .unwrap_or_default();
+    if module.starts_with("pandas") {
+        py.import_bound("rvgsrust_xlsxwriter.dataframe")?
+            .call_method1("_pandas_for_arrow", (data, index))
+    } else if index == Some(true) {
+        Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "write_dataframe(index=True) only applies to pandas DataFrames; \
+             Polars and Arrow tables have no index",
+        ))
+    } else {
+        Ok(data.clone())
+    }
+}
+
+fn units_per_day(unit: &TimeUnit) -> f64 {
+    match unit {
+        TimeUnit::Second => 86_400.0,
+        TimeUnit::Millisecond => 86_400_000.0,
+        TimeUnit::Microsecond => 86_400_000_000.0,
+        TimeUnit::Nanosecond => 86_400_000_000_000.0,
+    }
+}
+
+/// How a column of this type is written: (normalisation, default number
+/// format kind: 0 none, 1 date, 2 datetime, 3 time, 4 duration). None means
+/// the type has no Excel representation.
+fn plan_column(dt: &ArrowDataType) -> Option<(Norm, u8)> {
+    use ArrowDataType as D;
+    match dt {
+        D::Int8
+        | D::Int16
+        | D::Int32
+        | D::Int64
+        | D::UInt8
+        | D::UInt16
+        | D::UInt32
+        | D::UInt64
+        | D::Float32
+        | D::Float64
+        | D::Utf8
+        | D::LargeUtf8
+        | D::Utf8View
+        | D::Boolean => Some((Norm::Keep, 0)),
+        D::Date32 | D::Date64 => Some((Norm::Keep, 1)),
+        D::Timestamp(_, _) => Some((Norm::Keep, 2)),
+        D::Float16 => Some((Norm::Cast(D::Float32), 0)),
+        D::Decimal128(_, _) | D::Decimal256(_, _) => Some((Norm::Cast(D::Float64), 0)),
+        D::Null => Some((Norm::Cast(D::Utf8), 0)),
+        D::Time32(u) | D::Time64(u) => Some((Norm::TimeDays(units_per_day(u)), 3)),
+        D::Duration(u) => Some((Norm::DurationDays(units_per_day(u)), 4)),
+        D::Dictionary(_, value) => {
+            // Decode to the value type (string-like ones to plain Utf8).
+            let target = match value.as_ref() {
+                D::Utf8View | D::Utf8 => D::Utf8,
+                other => other.clone(),
+            };
+            match plan_column(&target) {
+                Some((Norm::Keep, kind)) => Some((Norm::Cast(target), kind)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn apply_norm(array: &ArrayRef, norm: &Norm) -> PyResult<ArrayRef> {
+    match norm {
+        Norm::Keep => Ok(array.clone()),
+        Norm::Cast(target) => arrow::compute::cast(array, target).map_err(to_pyerr),
+        Norm::TimeDays(per_day) | Norm::DurationDays(per_day) => {
+            let ints = arrow::compute::cast(array, &ArrowDataType::Int64).map_err(to_pyerr)?;
+            let ints = ints
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("cast to Int64 yields an Int64Array");
+            let days: Float64Array = ints.iter().map(|v| v.map(|x| x as f64 / per_day)).collect();
+            Ok(Arc::new(days))
+        }
+    }
 }
 
 // Every downcast below is guarded by having just matched the exact
@@ -2242,6 +2401,10 @@ struct Worksheet {
     // callers exposed to that.
     constant_memory: bool,
     min_allowed_row: Cell<u32>,
+    // Bits NF_NAN / NF_INF / NF_NEG_INF: set once the user has chosen their
+    // own text with set_nan_value() etc., which then wins over the default
+    // (blank for NaN, #NUM! for infinity).
+    nonfinite: Cell<u8>,
 }
 
 impl Worksheet {
@@ -2296,8 +2459,15 @@ impl Worksheet {
             let fmt = if is_header { head_fmt } else { data_fmt };
             for (c, val) in row_list.iter().enumerate() {
                 let cv = classify(&val)?;
-                write_value(sheet, row_num, start_col + c as u16, &cv, fmt)
-                    .map_err(xlsx_err_to_pyerr)?;
+                write_value(
+                    sheet,
+                    row_num,
+                    start_col + c as u16,
+                    &cv,
+                    fmt,
+                    self.nonfinite.get(),
+                )
+                .map_err(xlsx_err_to_pyerr)?;
             }
         }
 
@@ -2381,6 +2551,7 @@ impl Worksheet {
                     start_col + i as u16,
                     &CellValue::Str(Cow::Borrowed(h.as_str())),
                     head_fmt,
+                    self.nonfinite.get(),
                 )
                 .map_err(xlsx_err_to_pyerr)?;
             }
@@ -2413,8 +2584,15 @@ impl Worksheet {
                     Some(v) => classify(&v)?,
                     None => CellValue::Blank,
                 };
-                write_value(sheet, row_cursor, start_col + i as u16, &cv, data_fmt)
-                    .map_err(xlsx_err_to_pyerr)?;
+                write_value(
+                    sheet,
+                    row_cursor,
+                    start_col + i as u16,
+                    &cv,
+                    data_fmt,
+                    self.nonfinite.get(),
+                )
+                .map_err(xlsx_err_to_pyerr)?;
             }
             row_cursor += 1;
         }
@@ -2431,7 +2609,14 @@ impl Worksheet {
         header_format: Option<&Format>,
         write_header: bool,
         column_formats: Option<&Bound<'_, PyDict>>,
+        index: Option<bool>,
     ) -> PyResult<()> {
+        // pandas keeps an index that Arrow turns into a surprise column
+        // ("__index_level_0__", or a named index). Apply the explicit
+        // policy first: index=None keeps named indexes only, True keeps
+        // all, False drops all. Other libraries have no index.
+        let prepared = prepare_index(py, data, index)?;
+        let data = &prepared;
         let reader = arrow_stream_reader(data)?;
         // schema() is available from RecordBatchReader before any batch is
         // consumed, so the whole schema can still be validated up front
@@ -2478,57 +2663,39 @@ impl Worksheet {
 
         // Check every column's type up front so we fail with one clear
         // error instead of partway through a partially-written sheet.
+        let mut norms: Vec<Norm> = Vec::with_capacity(field_names.len());
         for field in schema.fields() {
-            match field.data_type() {
-                ArrowDataType::Int8
-                | ArrowDataType::Int16
-                | ArrowDataType::Int32
-                | ArrowDataType::Int64
-                | ArrowDataType::UInt8
-                | ArrowDataType::UInt16
-                | ArrowDataType::UInt32
-                | ArrowDataType::UInt64
-                | ArrowDataType::Float32
-                | ArrowDataType::Float64
-                | ArrowDataType::Utf8
-                | ArrowDataType::LargeUtf8
-                | ArrowDataType::Utf8View
-                | ArrowDataType::Boolean => col_kind.push(0),
-                ArrowDataType::Date32 | ArrowDataType::Date64 => col_kind.push(1),
-                // TimeUnit has exactly four variants, all handled by
-                // resolve_arrow_column, so the unit needs no check here.
-                // The timezone does: Excel has no concept of one, and
-                // silently shifting someone's timestamps by their UTC
-                // offset is the kind of error that only shows up much
-                // later. Warned once per column, at schema-validation
-                // time, so it costs nothing on the per-cell hot path.
-                ArrowDataType::Timestamp(_, tz) => {
-                    col_kind.push(2);
-                    if let Some(tz) = tz {
-                        let warn_cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
-                        PyErr::warn_bound(
-                            py,
-                            warn_cls.as_any(),
-                            &format!(
-                                "write_dataframe(): column '{}' is timezone-aware \
-                                 ({tz}); Excel has no timezone concept, so values \
-                                 are written as UTC wall-clock time. Convert with \
-                                 .dt.tz_convert(None) first to choose the offset \
-                                 yourself.",
-                                field.name()
-                            ),
-                            1,
-                        )?;
-                    }
-                }
-                other => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-                        "write_dataframe(): column '{}' has type {other:?}, \
-                         which isn't supported yet ({SUPPORTED_ARROW_TYPES})",
+            let Some((norm, kind)) = plan_column(field.data_type()) else {
+                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+                    "write_dataframe(): column '{}' has type {:?}, \
+                     which isn't supported ({SUPPORTED_ARROW_TYPES})",
+                    field.name(),
+                    field.data_type()
+                )));
+            };
+            // The timezone half of Timestamp(unit, tz): Excel has no concept
+            // of one, and silently shifting someone's timestamps by their
+            // UTC offset is the kind of error that only shows up much
+            // later. Warned once per column, at schema-validation time, so
+            // it costs nothing on the per-cell hot path.
+            if let ArrowDataType::Timestamp(_, Some(tz)) = field.data_type() {
+                let warn_cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
+                PyErr::warn_bound(
+                    py,
+                    warn_cls.as_any(),
+                    &format!(
+                        "write_dataframe(): column '{}' is timezone-aware \
+                         ({tz}); Excel has no timezone concept, so values \
+                         are written as UTC wall-clock time. Convert with \
+                         .dt.tz_convert(None) first to choose the offset \
+                         yourself.",
                         field.name()
-                    )));
-                }
+                    ),
+                    1,
+                )?;
             }
+            col_kind.push(kind);
+            norms.push(norm);
         }
 
         let head_fmt = header_format.map(|f| &f.inner);
@@ -2561,20 +2728,16 @@ impl Worksheet {
         let col_fmts_owned: Vec<Option<RustFormat>> = col_kind
             .iter()
             .zip(requested_fmt_by_pos.into_iter())
-            .map(|(&kind, requested)| match (kind, requested) {
-                (0, None) => None,
-                (1, None) => Some(RustFormat::new().set_num_format("yyyy-mm-dd")),
-                (2, None) => Some(RustFormat::new().set_num_format("yyyy-mm-dd hh:mm:ss")),
-                (0, Some(f)) => Some(f),
-                // The caller's own number format wins; the default is only
-                // filled in when their Format doesn't set one (issue #60).
-                (1, Some(f)) if !has_num_format(&f) => Some(f.set_num_format("yyyy-mm-dd")),
-                (2, Some(f)) if !has_num_format(&f) => {
-                    Some(f.set_num_format("yyyy-mm-dd hh:mm:ss"))
-                }
-                (1 | 2, Some(f)) => Some(f),
-                _ => unreachable!("col_kind only ever holds 0, 1, or 2"),
-            })
+            .map(
+                |(&kind, requested)| match (default_num_format(kind), requested) {
+                    (None, requested) => requested,
+                    (Some(nf), None) => Some(RustFormat::new().set_num_format(nf)),
+                    // The caller's own number format wins; the default is only
+                    // filled in when their Format doesn't set one (issue #60).
+                    (Some(nf), Some(f)) if !has_num_format(&f) => Some(f.set_num_format(nf)),
+                    (Some(_), Some(f)) => Some(f),
+                },
+            )
             .collect();
 
         let mut row_cursor = start_row;
@@ -2613,6 +2776,7 @@ impl Worksheet {
                             start_col + i as u16,
                             &CellValue::Str(Cow::Borrowed(name.as_str())),
                             head_fmt,
+                            self.nonfinite.get(),
                         )
                         .map_err(xlsx_err_to_pyerr)?;
                     }
@@ -2630,21 +2794,24 @@ impl Worksheet {
             // which treat TypeError as "unsupported type, retry another way"
             // -- notably dataframe.py's per-cell fallback -- do not silently
             // re-write the same rows and duplicate them.
-            let columns: Vec<ArrowColumn<'_>> = match (0..batch.num_columns())
-                .map(|c| resolve_arrow_column(batch.column(c).as_ref()))
-                .collect::<PyResult<Vec<_>>>()
-            {
-                Ok(cols) => cols,
-                Err(e) => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "write_dataframe(): a record batch's column type disagrees with \
-                         the stream's declared schema after {} row(s) had already been \
-                         written. The worksheet is now partially written and this call \
-                         cannot be safely retried. Underlying error: {e}",
-                        row_cursor.saturating_sub(start_row)
-                    )));
-                }
+            let batch_err = |e: PyErr| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "write_dataframe(): a record batch's column type disagrees with \
+                     the stream's declared schema after {} row(s) had already been \
+                     written. The worksheet is now partially written and this call \
+                     cannot be safely retried. Underlying error: {e}",
+                    row_cursor.saturating_sub(start_row)
+                ))
             };
+            let normalized: Vec<ArrayRef> = (0..batch.num_columns())
+                .map(|c| apply_norm(batch.column(c), &norms[c]))
+                .collect::<PyResult<Vec<_>>>()
+                .map_err(batch_err)?;
+            let columns: Vec<ArrowColumn<'_>> = normalized
+                .iter()
+                .map(|a| resolve_arrow_column(a.as_ref()))
+                .collect::<PyResult<Vec<_>>>()
+                .map_err(batch_err)?;
 
             // Column formats (including any column_formats merge) were
             // computed once before this loop, keyed by position -- same
@@ -2708,8 +2875,15 @@ impl Worksheet {
                         continue;
                     }
                     let col_num = start_col + c as u16;
-                    write_value(sheet, row_cursor, col_num, &cv, col_fmts[c])
-                        .map_err(|e| arrow_write_err(&cv, &field_names[c], r, e))?;
+                    write_value(
+                        sheet,
+                        row_cursor,
+                        col_num,
+                        &cv,
+                        col_fmts[c],
+                        self.nonfinite.get(),
+                    )
+                    .map_err(|e| arrow_write_err(&cv, &field_names[c], r, e))?;
                 }
                 row_cursor += 1;
             }
@@ -2835,7 +3009,9 @@ impl Worksheet {
         let cv = classify(value)?;
         self.check_row_order(row)?;
         let fmt = format.map(|f| &f.inner);
-        self.with_sheet(py, |sheet| write_value(sheet, row, col, &cv, fmt))
+        self.with_sheet(py, |sheet| {
+            write_value(sheet, row, col, &cv, fmt, self.nonfinite.get())
+        })
     }
 
     #[pyo3(signature = (row, col, values, format=None))]
@@ -2855,7 +3031,7 @@ impl Worksheet {
         }
         self.with_sheet(py, |sheet| {
             for (i, cv) in classified.iter().enumerate() {
-                write_value(sheet, row, col + i as u16, cv, fmt)?;
+                write_value(sheet, row, col + i as u16, cv, fmt, self.nonfinite.get())?;
             }
             Ok(())
         })
@@ -2881,7 +3057,7 @@ impl Worksheet {
         }
         self.with_sheet(py, |sheet| {
             for (i, cv) in classified.iter().enumerate() {
-                write_value(sheet, row + i as u32, col, cv, fmt)?;
+                write_value(sheet, row + i as u32, col, cv, fmt, self.nonfinite.get())?;
             }
             Ok(())
         })
@@ -2932,7 +3108,14 @@ impl Worksheet {
             for i in 0..max_len {
                 for (c, vals) in classified.iter().enumerate() {
                     if let Some(cv) = vals.get(i) {
-                        write_value(sheet, row + i as u32, col + c as u16, cv, fmt)?;
+                        write_value(
+                            sheet,
+                            row + i as u32,
+                            col + c as u16,
+                            cv,
+                            fmt,
+                            self.nonfinite.get(),
+                        )?;
                     }
                 }
             }
@@ -3041,7 +3224,7 @@ impl Worksheet {
     // col_fmts_owned below), not per cell, so it doesn't touch the fast
     // path's per-cell cost. Unknown column names raise ValueError before
     // any row is written.
-    #[pyo3(signature = (start_row, start_col, data, header_format=None, write_header=true, column_formats=None))]
+    #[pyo3(signature = (start_row, start_col, data, header_format=None, write_header=true, column_formats=None, index=None))]
     fn write_dataframe(
         &self,
         py: Python<'_>,
@@ -3051,6 +3234,7 @@ impl Worksheet {
         header_format: Option<&Format>,
         write_header: bool,
         column_formats: Option<&Bound<'_, PyDict>>,
+        index: Option<bool>,
     ) -> PyResult<()> {
         guard(|| {
             self.write_dataframe_impl(
@@ -3061,6 +3245,7 @@ impl Worksheet {
                 header_format,
                 write_header,
                 column_formats,
+                index,
             )
         })
     }
@@ -3502,6 +3687,7 @@ impl Worksheet {
     // ---- NaN / infinity display strings ----
 
     fn set_nan_value(&self, py: Python<'_>, value: &str) -> PyResult<()> {
+        self.nonfinite.set(self.nonfinite.get() | NF_NAN);
         self.with_sheet(py, |sheet| {
             sheet.set_nan_value(value);
             Ok(())
@@ -3509,6 +3695,7 @@ impl Worksheet {
     }
 
     fn set_infinity_value(&self, py: Python<'_>, value: &str) -> PyResult<()> {
+        self.nonfinite.set(self.nonfinite.get() | NF_INF);
         self.with_sheet(py, |sheet| {
             sheet.set_infinity_value(value);
             Ok(())
@@ -3516,6 +3703,7 @@ impl Worksheet {
     }
 
     fn set_neg_infinity_value(&self, py: Python<'_>, value: &str) -> PyResult<()> {
+        self.nonfinite.set(self.nonfinite.get() | NF_NEG_INF);
         self.with_sheet(py, |sheet| {
             sheet.set_neg_infinity_value(value);
             Ok(())
@@ -3726,7 +3914,16 @@ impl Worksheet {
         let default_fmt = RustFormat::new();
         let fmt: &RustFormat = format.map(|f| &f.inner).unwrap_or(&default_fmt);
         self.with_sheet(py, |sheet| {
-            merge_value(sheet, first_row, first_col, last_row, last_col, &cv, fmt)
+            merge_value(
+                sheet,
+                first_row,
+                first_col,
+                last_row,
+                last_col,
+                &cv,
+                fmt,
+                self.nonfinite.get(),
+            )
         })
     }
 
@@ -4973,6 +5170,7 @@ impl Workbook {
                 index,
                 constant_memory: streaming,
                 min_allowed_row: Cell::new(0),
+                nonfinite: Cell::new(0),
             },
         )
     }
@@ -5003,6 +5201,7 @@ impl Workbook {
                 index,
                 constant_memory: false,
                 min_allowed_row: Cell::new(0),
+                nonfinite: Cell::new(0),
             },
         )
     }

@@ -7,9 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > Upgrading from 0.3.x? See [MIGRATION.md](MIGRATION.md) for every behaviour, signature and type change in one place.
 
-## [0.5.2]
+## [0.6.0]
 
 Found by a second audit: fuzzing every public method with adversarial arguments, a dependency-advisory check, and a review of the packaging and workflows.
+
+### Changed (behaviour)
+- **NaN and infinity.** `NaN` is now an empty cell everywhere (`write()`, `write_row()`, Polars/Arrow float columns; pandas already did this), and `+inf` / `-inf` are the Excel error `#NUM!`. Before, upstream wrote the *text* "NAN" / "INF" into number columns. `set_nan_value()`, `set_infinity_value()` and `set_neg_infinity_value()` still work and always win over the new defaults.
+- **pandas index.** An unnamed non-range index no longer leaks in as an `__index_level_0__` column (and was inconsistently ignored for some index types). Named index levels still become columns. New `index=None | True | False` argument on `write_dataframe()` and `write_pandas_dataframe()`.
+
+### Added
+- **DataFrame column types.** `write_dataframe()` now writes categorical/dictionary columns (decoded), `decimal128`/`decimal256`, `time32`/`time64` (real times, `hh:mm:ss`), `duration` (real elapsed times, `[h]:mm:ss`, so 30 hours does not wrap), `null` and `float16` columns instead of raising `TypeError`. Binary, list, struct, map, interval and union columns have no Excel representation and still raise `TypeError`, now with a message that says so, before anything is written.
 
 ### Fixed
 - **A hard process abort.** `add_table()`, `merge_range()`, `write_array_formula()` and `write_dynamic_array_formula()` reserve every cell of their range up front (about 55, 160 and 150 bytes per cell). A range such as a whole column block asked for gigabytes at once and killed the Python process (`SIGABRT`, no exception) or hung. Estimated memory of 32 GB or more is now refused with a `ValueError` naming the size; 2 GB or more emits a `UserWarning`. Conditional formats, validations and autofilters are constant-time and unaffected.
