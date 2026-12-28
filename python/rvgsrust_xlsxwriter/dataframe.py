@@ -97,6 +97,8 @@ def write_polars_dataframe(worksheet, df, row=0, col=0, header_format=None, colu
             Merged into each column's cells on the fast Arrow path --
             see module docstring for what "merged" means for
             date/datetime columns.
+        index: None (default) writes named index levels as columns and
+            drops unnamed ones; True writes every level; False drops all.
     """
     if not HAS_POLARS:
         raise ImportError("Polars is not installed. Install with: pip install polars")
@@ -128,7 +130,50 @@ def write_polars_dataframe(worksheet, df, row=0, col=0, header_format=None, colu
     )
 
 
-def write_pandas_dataframe(worksheet, df, row=0, col=0, header_format=None, column_formats=None):
+def _index_names(df):
+    return list(df.index.names)
+
+
+def _pandas_with_index_policy(df, index=None):
+    """Return a DataFrame whose index is handled per `index`:
+
+    - None (default): named index levels become columns (with their name as
+      the header); unnamed ones -- the usual leftovers of filtering or
+      sorting -- are dropped.
+    - True: every level becomes a column (unnamed: "index", "level_1", ...).
+    - False: the index is dropped.
+
+    A default RangeIndex is never copied or touched.
+    """
+    names = _index_names(df)
+    is_range = isinstance(df.index, pd.RangeIndex) and all(n is None for n in names)
+    if index is False:
+        return df if is_range else df.reset_index(drop=True)
+    if index is True:
+        return df.reset_index()
+    named = [i for i, n in enumerate(names) if n is not None]
+    if not named:
+        return df if is_range else df.reset_index(drop=True)
+    unnamed = [i for i, n in enumerate(names) if n is None]
+    out = df.reset_index(level=unnamed, drop=True) if unnamed else df
+    return out.reset_index()
+
+
+def _pandas_for_arrow(df, index=None):
+    """Called from Worksheet.write_dataframe() for pandas input. Dropping an
+    index goes through pyarrow with preserve_index=False (no pandas copy);
+    keeping one resets it into ordinary columns first."""
+    names = _index_names(df)
+    keep = index is True or (index is None and any(n is not None for n in names))
+    if keep:
+        return _pandas_with_index_policy(df, index)
+    if isinstance(df.index, pd.RangeIndex) and all(n is None for n in names):
+        return df
+    import pyarrow as pa
+    return pa.Table.from_pandas(df, preserve_index=False)
+
+
+def write_pandas_dataframe(worksheet, df, row=0, col=0, header_format=None, column_formats=None, index=None):
     """Write a Pandas DataFrame to a worksheet.
 
     Args:
@@ -148,6 +193,7 @@ def write_pandas_dataframe(worksheet, df, row=0, col=0, header_format=None, colu
     if not isinstance(df, pd.DataFrame):
         raise TypeError(f"Expected Pandas DataFrame, got {type(df)}")
 
+    df = _pandas_with_index_policy(df, index)
     columns = [str(c) for c in df.columns]
 
     try:

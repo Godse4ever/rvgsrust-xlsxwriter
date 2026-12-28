@@ -1,8 +1,8 @@
-# Upgrading to 0.5.0
+# Upgrading to 0.6.0
 
 Written for people updating their code, and for AI assistants asked to do it.
 Every row below was produced by running the same snippet on **0.3.6** (the
-last release before the dependency upgrades) and on **0.5.0**.
+last release before the dependency upgrades) and on **0.5.x**.
 
 **Summary:** no Python function, class or argument was removed or renamed, and
 the Python API has no deprecations. What changed is *behaviour* (output for the
@@ -26,7 +26,7 @@ Supported and tested: Python 3.9 - 3.13.
 ## 1. Behaviour changes (same call, different result)
 
 ```text
-call                                   0.3.6                         0.5.0
+call                                   0.3.6                         0.6.0
 -------------------------------------  ----------------------------  ----------------------------------
 ws.write(r, c, datetime.time(13, 30))  text "13:30:00"               number, shown hh:mm:ss
 ws.write(r, c, timedelta(hours=30))    text "1 day, 6:00:00"         number, shown [h]:mm:ss
@@ -35,6 +35,15 @@ ws.write(r, c, pd.NaT)                 TypeError                     blank cell
 ws.write(r, c, np.datetime64(...))     text                          real date/datetime (NaT -> blank)
 ws.write(r, c, date, fmt)              bare serial "45293" if fmt    date format applied under your
                                        has no number format          format; your own num_format wins
+ws.write(r, c, float("nan")) and         text "NAN"                    empty cell (NaN = missing)
+  Polars/Arrow NaN in float columns
+ws.write(r, c, float("inf")) and         text "INF" / "-INF"           Excel error #NUM!
+  float columns with +/-inf
+Categorical, Decimal, Time, Duration,    TypeError from                written (decoded / number / time /
+  Null, Float16 columns                    write_dataframe               duration / empty / number)
+pandas DataFrame with an unnamed         extra "__index_level_0__"     never written; named index levels
+  non-range index                          column (or none: it was       still become columns; new `index=`
+                                           inconsistent)                 argument: None | True | False
 write_pandas/polars_dataframe          NaN -> text "NAN"; pd.NA ->   blank cells; per-row dtype
   (unsupported-column fallback)        "<NA>"; rows coerced          coercion removed
 ws.write(r, c, 2**60 + 1)              silent digit loss             same value saved, plus UserWarning
@@ -52,6 +61,11 @@ output size                            ZIP64 off                     ZIP64 on (+
                                                                      4 GB now save instead of failing
 data bar / color scale / icon set   written for the classic       not written (Excel has no such
   .set_stop_if_true(True)            icon sets, ignored by Excel   option); now emits a UserWarning
+add_table / merge_range / array formula  process abort (SIGABRT) or      ValueError ("... GB of memory") at
+  over an absurdly large range            hang                          >= 32 GB estimated; UserWarning >= 2 GB
+Rust panic inside a worksheet call or     pyo3_runtime.PanicException   RuntimeError (internal error) or
+  while saving                            (a BaseException)             OSError (I/O such as disk full)
+set_page_breaks([0])                      PanicException                no-op (zeros are ignored)
 ```
 
 **How to restore the old behaviour**
@@ -63,7 +77,8 @@ data bar / color scale / icon set   written for the classic       not written (E
 - *ZIP64:* `wb.use_zip_large_file(False)`.
 - *autofit:* there is no switch; the new widths are the correct ones. Pin a
   width with `set_column_width()` where layout must not move.
-- *NaN as text:* `ws.write(r, c, "NAN")` if you really wanted the text.
+- *NaN / infinity as text:* `ws.set_nan_value("NAN")`, `ws.set_infinity_value("INF")`, `ws.set_neg_infinity_value("-INF")` restore the old strings per worksheet (these settings always win over the new defaults).
+- *Index column back:* `index=True` (every level) when calling `write_dataframe()` / `write_pandas_dataframe()`.
 
 **`set_stop_if_true()` on data bars, color scales and icon sets.** Excel has no
 "Stop If True" option for these rule types (Microsoft: the check box can't be
@@ -156,7 +171,7 @@ ws.autofit_to_max_width(w)                    ws.autofit(max_width=w)
 wb.add_worksheet_with_constant_memory()       wb.add_worksheet(constant_memory=True)
 wb.add_worksheet_with_low_memory()            wb.add_worksheet(low_memory=True)
 Chart.new_column() / Chart::new_line()        Chart("column") / Chart("line")
-write_pandas_dataframe + NaN as "NAN" text    nothing: NaN is now blank
+NaN written as "NAN" text              nothing: NaN is now an empty cell
 ```
 
 ## 7. For AI assistants updating code against this library

@@ -1,8 +1,9 @@
 use arrow::array::{
-    Array, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, Int8Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
 };
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
@@ -20,6 +21,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
 
 // ============================================
 // ERROR HELPER
@@ -784,6 +786,78 @@ fn warn_stop_if_true_ignored(py: Python<'_>, kind: &str) -> PyResult<()> {
     )
 }
 
+/// Turn a Rust panic that escaped rust_xlsxwriter into a normal, catchable
+/// Python exception. Left alone, PyO3 raises `PanicException`, which derives
+/// from BaseException: `except Exception` does not catch it, so one bad input
+/// (or a full disk during a streaming write) would unwind through user code.
+/// I/O failures surface as OSError; anything else as RuntimeError with the
+/// original message so it can be reported.
+fn panic_to_pyerr(payload: Box<dyn std::any::Any + Send>) -> PyErr {
+    let msg = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "unknown panic".to_string());
+    if msg.contains("Couldn't write to xml file")
+        || msg.contains("Couldn't write to")
+        || msg.contains("os error")
+        || msg.contains("Os {")
+    {
+        PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
+            "I/O error while writing the workbook (disk full or unwritable temp directory?): {msg}"
+        ))
+    } else {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "internal error in rust_xlsxwriter (this is a bug; please report it with the call that triggered it): {msg}"
+        ))
+    }
+}
+
+fn guard<T>(f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(payload) => Err(panic_to_pyerr(payload)),
+    }
+}
+
+/// Memory an area-proportional call needs. add_table() and merge_range()
+/// reserve every cell of the range up front (about 55 and 160 bytes per
+/// cell), so an enormous range doesn't fail with an exception: the
+/// allocation aborts the whole Python process. Warn when it gets heavy and
+/// refuse when it can only end in an abort or the OOM killer.
+fn check_area_cost(
+    py: Python<'_>,
+    what: &str,
+    rows: u64,
+    cols: u64,
+    bytes_per_cell: u64,
+) -> PyResult<()> {
+    const WARN_BYTES: u64 = 2 << 30;
+    const REFUSE_BYTES: u64 = 32 << 30;
+    let cells = rows.saturating_mul(cols);
+    let bytes = cells.saturating_mul(bytes_per_cell);
+    if bytes >= REFUSE_BYTES {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "{what} over {rows} rows x {cols} columns ({cells} cells) would need roughly {} GB of memory; \
+             refusing, because the allocation would abort the Python process. Use a smaller range.",
+            bytes >> 30
+        )));
+    }
+    if bytes >= WARN_BYTES {
+        let cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
+        PyErr::warn_bound(
+            py,
+            cls.as_any(),
+            &format!(
+                "{what} over {rows} rows x {cols} columns ({cells} cells) needs roughly {:.1} GB of memory.",
+                bytes as f64 / (1u64 << 30) as f64
+            ),
+            1,
+        )?;
+    }
+    Ok(())
+}
+
 /// Largest integer an f64 holds exactly. Excel stores every number as a
 /// double, so integers beyond this silently lose their low digits.
 const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0;
@@ -812,8 +886,11 @@ const EXCEL_UNIX_EPOCH_DAYS: f64 = 25569.0;
 // paths (per-column schema check and resolve_arrow_column's fallback)
 // can't drift apart as coverage grows.
 const SUPPORTED_ARROW_TYPES: &str = "supported: int8/16/32/64, uint8/16/32/64, \
-     float32/64, string/utf8, large_utf8, utf8view, bool, date32, date64, \
-     timestamp[s|ms|us|ns]";
+     float16/32/64, decimal128/256, string/utf8, large_utf8, utf8view, \
+     categorical/dictionary (of any supported type), bool, null, date32, date64, \
+     time32/time64, timestamp[s|ms|us|ns], duration[s|ms|us|ns]. Binary, list, \
+     struct, map, interval and union columns have no Excel representation: \
+     convert them (for example to strings) first";
 
 fn classify(value: &Bound<'_, PyAny>) -> PyResult<CellValue<'static>> {
     if value.is_none() {
@@ -921,14 +998,50 @@ fn classify_special(value: &Bound<'_, PyAny>) -> PyResult<Option<CellValue<'stat
 // rust_xlsxwriter 0.75 exposes separate `write_x` (unformatted) and
 // `write_x_with_format` methods rather than an `Option<&Format>`
 // parameter, so we branch once here instead of at every call site.
+/// Which non-finite kind a value is, as a bit for Worksheet::nonfinite.
+fn nonfinite_bit(n: f64) -> u8 {
+    if n.is_nan() {
+        NF_NAN
+    } else if n > 0.0 {
+        NF_INF
+    } else {
+        NF_NEG_INF
+    }
+}
+const NF_NAN: u8 = 1;
+const NF_INF: u8 = 2;
+const NF_NEG_INF: u8 = 4;
+
 fn write_value(
     sheet: &mut RustWorksheet,
     row: u32,
     col: u16,
     cv: &CellValue<'_>,
     fmt: Option<&RustFormat>,
+    nf: u8,
 ) -> Result<(), rust_xlsxwriter::XlsxError> {
     match (cv, fmt) {
+        // Excel stores neither NaN nor infinity. Unless the user chose their
+        // own text with set_nan_value()/set_infinity_value()/
+        // set_neg_infinity_value() (then upstream writes that text, as
+        // before), NaN -- which means "missing" -- is an empty cell, as
+        // pandas writes it, and +/-Infinity is Excel's #NUM! error: visible
+        // and numeric-typed, instead of the text "INF" in a number column.
+        (CellValue::Num(n), f) if !n.is_finite() && nf & nonfinite_bit(*n) == 0 => {
+            if n.is_nan() {
+                match f {
+                    Some(f) => sheet.write_blank(row, col, f).map(|_| ()),
+                    None => Ok(()),
+                }
+            } else {
+                match f {
+                    Some(f) => sheet.write_formula_with_format(row, col, "SQRT(-1)", f)?,
+                    None => sheet.write_formula(row, col, "SQRT(-1)")?,
+                };
+                sheet.set_formula_result(row, col, "#NUM!");
+                Ok(())
+            }
+        }
         (CellValue::Blank, Some(f)) => sheet.write_blank(row, col, f).map(|_| ()),
         (CellValue::Blank, None) => Ok(()), // nothing meaningful to write without a format
         (CellValue::Str(s), Some(f)) => sheet
@@ -1024,6 +1137,7 @@ fn merge_value(
     last_col: u16,
     cv: &CellValue<'_>,
     fmt: &RustFormat,
+    nf: u8,
 ) -> Result<(), rust_xlsxwriter::XlsxError> {
     // merge_range() itself only accepts a plain &str -- confirmed this
     // is still true as of rust_xlsxwriter 0.95.0 (checked the actual
@@ -1037,7 +1151,7 @@ fn merge_value(
     // SUM() over a merged numeric range still works, instead of every
     // merged value silently becoming text.
     sheet.merge_range(first_row, first_col, last_row, last_col, "", fmt)?;
-    write_value(sheet, first_row, first_col, cv, Some(fmt))
+    write_value(sheet, first_row, first_col, cv, Some(fmt), nf)
 }
 
 // ============================================
@@ -1142,6 +1256,123 @@ enum ArrowColumn<'a> {
     TimestampMillisecond(&'a TimestampMillisecondArray),
     TimestampMicrosecond(&'a TimestampMicrosecondArray),
     TimestampNanosecond(&'a TimestampNanosecondArray),
+}
+
+// Column types the fast path doesn't read directly are normalised first:
+// categorical/dictionary columns are decoded to their values, decimals become
+// numbers, null columns become empty, float16 widens to float32, and times
+// and durations become Excel's fraction-of-a-day numbers (with an hh:mm:ss /
+// [h]:mm:ss default format, like dates get theirs).
+enum Norm {
+    Keep,
+    Cast(ArrowDataType),
+    // Value in `units`, divided by units-per-day, shown as hh:mm:ss
+    TimeDays(f64),
+    // Same arithmetic, shown as [h]:mm:ss so 30 hours doesn't wrap to 06:00
+    DurationDays(f64),
+}
+
+/// Default number format for a column kind (see plan_column).
+fn default_num_format(kind: u8) -> Option<&'static str> {
+    match kind {
+        1 => Some("yyyy-mm-dd"),
+        2 => Some("yyyy-mm-dd hh:mm:ss"),
+        3 => Some("hh:mm:ss"),
+        4 => Some("[h]:mm:ss"),
+        _ => None,
+    }
+}
+
+/// Apply the `index` policy to a pandas DataFrame (see
+/// dataframe._pandas_for_arrow); anything else passes through unchanged.
+fn prepare_index<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    index: Option<bool>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let module: String = data
+        .get_type()
+        .getattr("__module__")
+        .and_then(|m| m.extract())
+        .unwrap_or_default();
+    if module.starts_with("pandas") {
+        py.import_bound("rvgsrust_xlsxwriter.dataframe")?
+            .call_method1("_pandas_for_arrow", (data, index))
+    } else if index == Some(true) {
+        Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "write_dataframe(index=True) only applies to pandas DataFrames; \
+             Polars and Arrow tables have no index",
+        ))
+    } else {
+        Ok(data.clone())
+    }
+}
+
+fn units_per_day(unit: &TimeUnit) -> f64 {
+    match unit {
+        TimeUnit::Second => 86_400.0,
+        TimeUnit::Millisecond => 86_400_000.0,
+        TimeUnit::Microsecond => 86_400_000_000.0,
+        TimeUnit::Nanosecond => 86_400_000_000_000.0,
+    }
+}
+
+/// How a column of this type is written: (normalisation, default number
+/// format kind: 0 none, 1 date, 2 datetime, 3 time, 4 duration). None means
+/// the type has no Excel representation.
+fn plan_column(dt: &ArrowDataType) -> Option<(Norm, u8)> {
+    use ArrowDataType as D;
+    match dt {
+        D::Int8
+        | D::Int16
+        | D::Int32
+        | D::Int64
+        | D::UInt8
+        | D::UInt16
+        | D::UInt32
+        | D::UInt64
+        | D::Float32
+        | D::Float64
+        | D::Utf8
+        | D::LargeUtf8
+        | D::Utf8View
+        | D::Boolean => Some((Norm::Keep, 0)),
+        D::Date32 | D::Date64 => Some((Norm::Keep, 1)),
+        D::Timestamp(_, _) => Some((Norm::Keep, 2)),
+        D::Float16 => Some((Norm::Cast(D::Float32), 0)),
+        D::Decimal128(_, _) | D::Decimal256(_, _) => Some((Norm::Cast(D::Float64), 0)),
+        D::Null => Some((Norm::Cast(D::Utf8), 0)),
+        D::Time32(u) | D::Time64(u) => Some((Norm::TimeDays(units_per_day(u)), 3)),
+        D::Duration(u) => Some((Norm::DurationDays(units_per_day(u)), 4)),
+        D::Dictionary(_, value) => {
+            // Decode to the value type (string-like ones to plain Utf8).
+            let target = match value.as_ref() {
+                D::Utf8View | D::Utf8 => D::Utf8,
+                other => other.clone(),
+            };
+            match plan_column(&target) {
+                Some((Norm::Keep, kind)) => Some((Norm::Cast(target), kind)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn apply_norm(array: &ArrayRef, norm: &Norm) -> PyResult<ArrayRef> {
+    match norm {
+        Norm::Keep => Ok(array.clone()),
+        Norm::Cast(target) => arrow::compute::cast(array, target).map_err(to_pyerr),
+        Norm::TimeDays(per_day) | Norm::DurationDays(per_day) => {
+            let ints = arrow::compute::cast(array, &ArrowDataType::Int64).map_err(to_pyerr)?;
+            let ints = ints
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("cast to Int64 yields an Int64Array");
+            let days: Float64Array = ints.iter().map(|v| v.map(|x| x as f64 / per_day)).collect();
+            Ok(Arc::new(days))
+        }
+    }
 }
 
 // Every downcast below is guarded by having just matched the exact
@@ -2170,9 +2401,500 @@ struct Worksheet {
     // callers exposed to that.
     constant_memory: bool,
     min_allowed_row: Cell<u32>,
+    // Bits NF_NAN / NF_INF / NF_NEG_INF: set once the user has chosen their
+    // own text with set_nan_value() etc., which then wins over the default
+    // (blank for NaN, #NUM! for infinity).
+    nonfinite: Cell<u8>,
 }
 
 impl Worksheet {
+    fn write_rows_impl(
+        &self,
+        py: Python<'_>,
+        start_row: u32,
+        start_col: u16,
+        rows: &Bound<'_, PyList>,
+        format: Option<&Format>,
+        header_format: Option<&Format>,
+        write_header: bool,
+    ) -> PyResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        // rows.len() is the total number of rows being written -- when
+        // write_header=True, the first element IS the header row (not an
+        // extra one). Adding header_rows here would double-count and push
+        // min_allowed_row one row past the actual last write, incorrectly
+        // rejecting valid subsequent writes in constant_memory mode.
+        let last_row = start_row + rows.len() as u32 - 1;
+        self.check_row_order_range(start_row, last_row)?;
+
+        let data_fmt = format.map(|f| &f.inner);
+        let head_fmt = header_format.map(|f| &f.inner);
+
+        // Single pass: borrow the worksheet once, then for each row read
+        // its values via list iteration and write them immediately.
+        // Iterating with .iter() rather than indexing every row/cell
+        // with get_item() avoids the per-access bounds check and
+        // PyResult wrapping get_item() carries -- .iter() advances a
+        // plain pointer, matching write_records()'s access pattern and
+        // benchmarking faster at 100k+ rows.
+        let wb_ref = self.workbook.borrow(py);
+        let mut wb = wb_ref
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?;
+        let sheet = wb
+            .worksheet_from_index(self.index)
+            .map_err(xlsx_err_to_pyerr)?;
+
+        for (row_num, (r, row_obj)) in (start_row..).zip(rows.iter().enumerate()) {
+            let row_list = row_obj.downcast::<PyList>().map_err(|_| {
+                PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "write_rows(): each row must be a list",
+                )
+            })?;
+            let is_header = write_header && r == 0;
+            let fmt = if is_header { head_fmt } else { data_fmt };
+            for (c, val) in row_list.iter().enumerate() {
+                let cv = classify(&val)?;
+                write_value(
+                    sheet,
+                    row_num,
+                    start_col + c as u16,
+                    &cv,
+                    fmt,
+                    self.nonfinite.get(),
+                )
+                .map_err(xlsx_err_to_pyerr)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn write_records_impl(
+        &self,
+        py: Python<'_>,
+        start_row: u32,
+        start_col: u16,
+        records: &Bound<'_, PyList>,
+        headers: Option<Vec<String>>,
+        format: Option<&Format>,
+        header_format: Option<&Format>,
+        write_header: bool,
+    ) -> PyResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+
+        // write_records() always writes rows sequentially starting at
+        // start_row (optionally +1 for the header row) through
+        // start_row + records.len() (+1) - 1, so the whole range can be
+        // validated in one check up front instead of once per row --
+        // consistent with write_records() being the bulk/low-per-call-
+        // overhead path.
+        let header_rows = if write_header { 1 } else { 0 };
+        let last_row = start_row + header_rows + records.len() as u32 - 1;
+        self.check_row_order_range(start_row, last_row)?;
+
+        let headers: Vec<String> = match headers {
+            Some(h) => h,
+            None => {
+                let first = records.get_item(0)?;
+                let first_dict = first.downcast::<PyDict>().map_err(|_| {
+                    PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                        "write_records() expects a list of dicts, or an explicit `headers` list",
+                    )
+                })?;
+                first_dict
+                    .keys()
+                    .iter()
+                    .map(|k| k.extract::<String>())
+                    .collect::<PyResult<Vec<String>>>()?
+            }
+        };
+
+        // Single pass: borrow the worksheet once, then read each dict
+        // value and write it immediately. This avoids materializing a
+        // full Vec<Vec<CellValue>> copy of the dataset before writing
+        // (100k+ extra heap allocations for a 100k-row sheet) -- read
+        // and write are interleaved instead.
+        let data_fmt = format.map(|f| &f.inner);
+        let head_fmt = header_format.map(|f| &f.inner);
+
+        let wb_ref = self.workbook.borrow(py);
+        let mut wb = wb_ref
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?;
+        let sheet = wb
+            .worksheet_from_index(self.index)
+            .map_err(xlsx_err_to_pyerr)?;
+
+        // dict.get_item(key) converts `key` to a Python object on
+        // every call (K: ToPyObject) -- passing a &str/&String there
+        // allocates a brand new PyUnicode object per lookup, which
+        // adds up to 500,000 allocations for a 100k-row x 5-col sheet.
+        // Building each header's Python string object once up front
+        // and reusing it removes that per-cell allocation.
+        let header_objs: Vec<Bound<'_, PyString>> =
+            headers.iter().map(|h| PyString::new_bound(py, h)).collect();
+
+        let mut row_cursor = start_row;
+        if write_header {
+            for (i, h) in headers.iter().enumerate() {
+                write_value(
+                    sheet,
+                    row_cursor,
+                    start_col + i as u16,
+                    &CellValue::Str(Cow::Borrowed(h.as_str())),
+                    head_fmt,
+                    self.nonfinite.get(),
+                )
+                .map_err(xlsx_err_to_pyerr)?;
+            }
+            row_cursor += 1;
+        }
+
+        for record in records.iter() {
+            let dict = record.downcast::<PyDict>().map_err(|_| {
+                PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "write_records() expects every record to be a dict",
+                )
+            })?;
+
+            // NOTE: a "read via dict.values() when this record's key
+            // order matches headers" fast path was tried here and
+            // reverted. A length-only check silently misaligned columns
+            // when a same-length record had its keys in a different
+            // order (verified this really happens); fixing that
+            // required comparing actual key order too (via dict.iter(),
+            // since dict.keys()/dict.values() each materialize a new
+            // PyList per call and cost more than they saved). Once
+            // correct, it measured as a wash against the get_item path
+            // below (0.98-0.99x, i.e. not faster) -- the safety check
+            // costs about what the hash lookups it would have replaced
+            // cost. Not worth the added code complexity for no
+            // measured benefit.
+            for (i, key_obj) in header_objs.iter().enumerate() {
+                let value = dict.get_item(key_obj)?;
+                let cv = match value {
+                    Some(v) => classify(&v)?,
+                    None => CellValue::Blank,
+                };
+                write_value(
+                    sheet,
+                    row_cursor,
+                    start_col + i as u16,
+                    &cv,
+                    data_fmt,
+                    self.nonfinite.get(),
+                )
+                .map_err(xlsx_err_to_pyerr)?;
+            }
+            row_cursor += 1;
+        }
+
+        Ok(())
+    }
+
+    fn write_dataframe_impl(
+        &self,
+        py: Python<'_>,
+        start_row: u32,
+        start_col: u16,
+        data: &Bound<'_, PyAny>,
+        header_format: Option<&Format>,
+        write_header: bool,
+        column_formats: Option<&Bound<'_, PyDict>>,
+        index: Option<bool>,
+    ) -> PyResult<()> {
+        // pandas keeps an index that Arrow turns into a surprise column
+        // ("__index_level_0__", or a named index). Apply the explicit
+        // policy first: index=None keeps named indexes only, True keeps
+        // all, False drops all. Other libraries have no index.
+        let prepared = prepare_index(py, data, index)?;
+        let data = &prepared;
+        let reader = arrow_stream_reader(data)?;
+        // schema() is available from RecordBatchReader before any batch is
+        // consumed, so the whole schema can still be validated up front
+        // without materialising the data.
+        let schema = reader.schema();
+        let field_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+
+        // column_formats validation and extraction happens up front, same
+        // as the dtype checks below, so an unknown column name is
+        // reported before any row is written rather than partway through.
+        // The PyRef is only borrowed long enough to clone the underlying
+        // RustFormat out of it -- everything downstream works on owned
+        // RustFormat values, so there is no PyO3 lifetime to thread
+        // through the batch loop.
+        let mut requested_fmt_by_pos: Vec<Option<RustFormat>> =
+            (0..field_names.len()).map(|_| None).collect();
+        if let Some(cf) = column_formats {
+            let mut unknown: Vec<String> = Vec::new();
+            for (key, value) in cf.iter() {
+                let name: String = key.extract()?;
+                match field_names.iter().position(|n| n == &name) {
+                    Some(idx) => {
+                        let fmt_ref = value.extract::<PyRef<'_, Format>>()?;
+                        requested_fmt_by_pos[idx] = Some(fmt_ref.inner.clone());
+                    }
+                    None => unknown.push(name),
+                }
+            }
+            if !unknown.is_empty() {
+                unknown.sort();
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "write_dataframe(): column_formats has key(s) not present in \
+                     the dataframe: {}. Available columns: {}",
+                    unknown.join(", "),
+                    field_names.join(", ")
+                )));
+            }
+        }
+
+        // 0 = no special number format, 1 = date, 2 = datetime. Recorded
+        // alongside the existing type-check loop below rather than in a
+        // second pass over schema.fields().
+        let mut col_kind: Vec<u8> = Vec::with_capacity(field_names.len());
+
+        // Check every column's type up front so we fail with one clear
+        // error instead of partway through a partially-written sheet.
+        let mut norms: Vec<Norm> = Vec::with_capacity(field_names.len());
+        for field in schema.fields() {
+            let Some((norm, kind)) = plan_column(field.data_type()) else {
+                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+                    "write_dataframe(): column '{}' has type {:?}, \
+                     which isn't supported ({SUPPORTED_ARROW_TYPES})",
+                    field.name(),
+                    field.data_type()
+                )));
+            };
+            // The timezone half of Timestamp(unit, tz): Excel has no concept
+            // of one, and silently shifting someone's timestamps by their
+            // UTC offset is the kind of error that only shows up much
+            // later. Warned once per column, at schema-validation time, so
+            // it costs nothing on the per-cell hot path.
+            if let ArrowDataType::Timestamp(_, Some(tz)) = field.data_type() {
+                let warn_cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
+                PyErr::warn_bound(
+                    py,
+                    warn_cls.as_any(),
+                    &format!(
+                        "write_dataframe(): column '{}' is timezone-aware \
+                         ({tz}); Excel has no timezone concept, so values \
+                         are written as UTC wall-clock time. Convert with \
+                         .dt.tz_convert(None) first to choose the offset \
+                         yourself.",
+                        field.name()
+                    ),
+                    1,
+                )?;
+            }
+            col_kind.push(kind);
+            norms.push(norm);
+        }
+
+        let head_fmt = header_format.map(|f| &f.inner);
+
+        // The number of rows is not knowable without consuming the stream,
+        // so only the starting row can be validated up front; the mark is
+        // advanced to the true last row once the stream is exhausted.
+        self.check_row_order(start_row)?;
+
+        // Temporal columns need a number format or Excel renders the raw
+        // serial. Built once for the whole call rather than per cell:
+        // rust_xlsxwriter dedupes identical formats in its xf table, so a
+        // per-cell Format would be correct but would allocate 100k times.
+        //
+        // column_formats merging happens here too, once per column
+        // rather than per batch or per cell: a column's dtype and its
+        // requested format are both fixed for the whole call, so the
+        // merged result is the same every time it would otherwise be
+        // recomputed. Merging means applying the dtype's number format
+        // on top of the user's format via the builder (set_num_format
+        // consumes and returns Self), not replacing one with the other
+        // -- a border and a date numFmtId are independent style axes in
+        // OOXML, so both survive in the same cellXf. This is the actual
+        // fix for the bug column_formats exists to solve: a column
+        // format applied via set_column_format()/set_column_range_format()
+        // loses to a cell's own number format under OOXML precedence
+        // rules, silently dropping borders on date/datetime columns.
+        // Merging into the per-cell format here sidesteps that rule
+        // entirely rather than tripping over it.
+        let col_fmts_owned: Vec<Option<RustFormat>> = col_kind
+            .iter()
+            .zip(requested_fmt_by_pos.into_iter())
+            .map(
+                |(&kind, requested)| match (default_num_format(kind), requested) {
+                    (None, requested) => requested,
+                    (Some(nf), None) => Some(RustFormat::new().set_num_format(nf)),
+                    // The caller's own number format wins; the default is only
+                    // filled in when their Format doesn't set one (issue #60).
+                    (Some(nf), Some(f)) if !has_num_format(&f) => Some(f.set_num_format(nf)),
+                    (Some(_), Some(f)) => Some(f),
+                },
+            )
+            .collect();
+
+        let mut row_cursor = start_row;
+        let mut started = false;
+        let mut warned_big_int = false;
+
+        for batch in reader {
+            let batch: RecordBatch = batch.map_err(to_pyerr)?;
+
+            // Borrowed per batch rather than once for the whole call. Pulling
+            // the next batch runs the producer's callback, which for a
+            // Python-implemented reader can execute arbitrary Python; holding
+            // the workbook borrow across that would turn any re-entrant access
+            // into an avoidable error. Re-borrowing costs one lookup per
+            // batch, not per cell.
+            let wb_ref = self.workbook.borrow(py);
+            let mut wb = wb_ref
+                .inner
+                .try_borrow_mut()
+                .map_err(|_| reentrant_workbook_err())?;
+            let sheet = wb
+                .worksheet_from_index(self.index)
+                .map_err(xlsx_err_to_pyerr)?;
+
+            // Written on the first batch rather than before the loop, so a
+            // producer that yields no batches at all still writes nothing --
+            // matching the previous behaviour of returning early when the
+            // collected Vec was empty.
+            if !started {
+                started = true;
+                if write_header {
+                    for (i, name) in field_names.iter().enumerate() {
+                        write_value(
+                            sheet,
+                            row_cursor,
+                            start_col + i as u16,
+                            &CellValue::Str(Cow::Borrowed(name.as_str())),
+                            head_fmt,
+                            self.nonfinite.get(),
+                        )
+                        .map_err(xlsx_err_to_pyerr)?;
+                    }
+                    row_cursor += 1;
+                }
+            }
+
+            let batch = &batch;
+            // The schema was validated up front from the reader's declared
+            // schema, so a failure here means a batch's actual column type
+            // disagrees with what the producer declared. By this point rows
+            // may already be on the sheet, which makes the failure
+            // unrecoverable: re-raise it as RuntimeError rather than the
+            // TypeError resolve_arrow_column() produces, so that callers
+            // which treat TypeError as "unsupported type, retry another way"
+            // -- notably dataframe.py's per-cell fallback -- do not silently
+            // re-write the same rows and duplicate them.
+            let batch_err = |e: PyErr| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "write_dataframe(): a record batch's column type disagrees with \
+                     the stream's declared schema after {} row(s) had already been \
+                     written. The worksheet is now partially written and this call \
+                     cannot be safely retried. Underlying error: {e}",
+                    row_cursor.saturating_sub(start_row)
+                ))
+            };
+            let normalized: Vec<ArrayRef> = (0..batch.num_columns())
+                .map(|c| apply_norm(batch.column(c), &norms[c]))
+                .collect::<PyResult<Vec<_>>>()
+                .map_err(batch_err)?;
+            let columns: Vec<ArrowColumn<'_>> = normalized
+                .iter()
+                .map(|a| resolve_arrow_column(a.as_ref()))
+                .collect::<PyResult<Vec<_>>>()
+                .map_err(batch_err)?;
+
+            // Column formats (including any column_formats merge) were
+            // computed once before this loop, keyed by position -- same
+            // for every batch, since a column's dtype and requested
+            // format don't change mid-stream. This replaces what used to
+            // be a per-batch match on each column's resolved ArrowColumn
+            // variant with a cheap reference lookup, so the inner
+            // per-cell loop below is untouched either way: passing
+            // column_formats adds work before the batch loop, not inside
+            // it.
+            let col_fmts: Vec<Option<&RustFormat>> =
+                col_fmts_owned.iter().map(|f| f.as_ref()).collect();
+
+            // Int64/UInt64 values beyond 2**53 can't be stored exactly in
+            // Excel. min/max are vectorised, so this is cheap next to the
+            // per-cell writes; warn once per write_dataframe() call.
+            if !warned_big_int {
+                let unsafe_int = columns.iter().any(|c| match c {
+                    ArrowColumn::Int64(a) => {
+                        arrow::compute::min(*a).is_some_and(|v| (v as f64) < -MAX_SAFE_INT)
+                            || arrow::compute::max(*a).is_some_and(|v| (v as f64) > MAX_SAFE_INT)
+                    }
+                    ArrowColumn::UInt64(a) => {
+                        arrow::compute::max(*a).is_some_and(|v| (v as f64) > MAX_SAFE_INT)
+                    }
+                    _ => false,
+                });
+                if unsafe_int {
+                    warned_big_int = true;
+                    Python::with_gil(|py| warn_unsafe_ints(py, "write_dataframe(): a column"))?;
+                }
+            }
+
+            for r in 0..batch.num_rows() {
+                for (c, col) in columns.iter().enumerate() {
+                    let cv = arrow_cell_value(col, r);
+                    // A null Arrow value stays genuinely absent from the
+                    // sheet, even when this column has a column_formats
+                    // entry. Before this check existed, a null in a
+                    // formatted column reached write_value() with
+                    // Some(fmt), which matches its Blank+Some(fmt) arm
+                    // and calls write_blank() -- materializing a cell
+                    // whose only purpose was to carry the format. That
+                    // arm is correct and stays as-is for the single-cell
+                    // APIs (write(), write_row(), write_records(), ...),
+                    // where an explicit None paired with a format is the
+                    // caller asking for a formatted blank cell on
+                    // purpose. A null in a dataframe column is a
+                    // different thing -- an absent value, not a request
+                    // for a styled blank -- so the skip is scoped to
+                    // this loop rather than to write_value() itself.
+                    //
+                    // On sparse wide data (the normal shape for survey
+                    // exports, where most variables are not asked of
+                    // most respondents) skipping nulls here is not a
+                    // minor saving: a 76,480-column sheet with ~115
+                    // populated cells per row was materializing all
+                    // 16,000 cells per row on the grid sheets, at 29x
+                    // the file size and 84x the write time.
+                    if matches!(cv, CellValue::Blank) {
+                        continue;
+                    }
+                    let col_num = start_col + c as u16;
+                    write_value(
+                        sheet,
+                        row_cursor,
+                        col_num,
+                        &cv,
+                        col_fmts[c],
+                        self.nonfinite.get(),
+                    )
+                    .map_err(|e| arrow_write_err(&cv, &field_names[c], r, e))?;
+                }
+                row_cursor += 1;
+            }
+        }
+
+        // row_cursor now sits one past the last row written.
+        self.advance_row_mark(row_cursor.saturating_sub(1));
+
+        Ok(())
+    }
+
     fn with_sheet<F, R>(&self, py: Python<'_>, f: F) -> PyResult<R>
     where
         F: FnOnce(&mut RustWorksheet) -> Result<R, rust_xlsxwriter::XlsxError>,
@@ -2185,7 +2907,7 @@ impl Worksheet {
         let sheet = wb
             .worksheet_from_index(self.index)
             .map_err(xlsx_err_to_pyerr)?;
-        f(sheet).map_err(xlsx_err_to_pyerr)
+        guard(|| f(sheet).map_err(xlsx_err_to_pyerr))
     }
 
     // Call before writing to `row`. No-op unless constant_memory is set.
@@ -2287,7 +3009,9 @@ impl Worksheet {
         let cv = classify(value)?;
         self.check_row_order(row)?;
         let fmt = format.map(|f| &f.inner);
-        self.with_sheet(py, |sheet| write_value(sheet, row, col, &cv, fmt))
+        self.with_sheet(py, |sheet| {
+            write_value(sheet, row, col, &cv, fmt, self.nonfinite.get())
+        })
     }
 
     #[pyo3(signature = (row, col, values, format=None))]
@@ -2307,7 +3031,7 @@ impl Worksheet {
         }
         self.with_sheet(py, |sheet| {
             for (i, cv) in classified.iter().enumerate() {
-                write_value(sheet, row, col + i as u16, cv, fmt)?;
+                write_value(sheet, row, col + i as u16, cv, fmt, self.nonfinite.get())?;
             }
             Ok(())
         })
@@ -2333,7 +3057,7 @@ impl Worksheet {
         }
         self.with_sheet(py, |sheet| {
             for (i, cv) in classified.iter().enumerate() {
-                write_value(sheet, row + i as u32, col, cv, fmt)?;
+                write_value(sheet, row + i as u32, col, cv, fmt, self.nonfinite.get())?;
             }
             Ok(())
         })
@@ -2384,7 +3108,14 @@ impl Worksheet {
             for i in 0..max_len {
                 for (c, vals) in classified.iter().enumerate() {
                     if let Some(cv) = vals.get(i) {
-                        write_value(sheet, row + i as u32, col + c as u16, cv, fmt)?;
+                        write_value(
+                            sheet,
+                            row + i as u32,
+                            col + c as u16,
+                            cv,
+                            fmt,
+                            self.nonfinite.get(),
+                        )?;
                     }
                 }
             }
@@ -2422,53 +3153,17 @@ impl Worksheet {
         header_format: Option<&Format>,
         write_header: bool,
     ) -> PyResult<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-
-        // rows.len() is the total number of rows being written -- when
-        // write_header=True, the first element IS the header row (not an
-        // extra one). Adding header_rows here would double-count and push
-        // min_allowed_row one row past the actual last write, incorrectly
-        // rejecting valid subsequent writes in constant_memory mode.
-        let last_row = start_row + rows.len() as u32 - 1;
-        self.check_row_order_range(start_row, last_row)?;
-
-        let data_fmt = format.map(|f| &f.inner);
-        let head_fmt = header_format.map(|f| &f.inner);
-
-        // Single pass: borrow the worksheet once, then for each row read
-        // its values via list iteration and write them immediately.
-        // Iterating with .iter() rather than indexing every row/cell
-        // with get_item() avoids the per-access bounds check and
-        // PyResult wrapping get_item() carries -- .iter() advances a
-        // plain pointer, matching write_records()'s access pattern and
-        // benchmarking faster at 100k+ rows.
-        let wb_ref = self.workbook.borrow(py);
-        let mut wb = wb_ref
-            .inner
-            .try_borrow_mut()
-            .map_err(|_| reentrant_workbook_err())?;
-        let sheet = wb
-            .worksheet_from_index(self.index)
-            .map_err(xlsx_err_to_pyerr)?;
-
-        for (row_num, (r, row_obj)) in (start_row..).zip(rows.iter().enumerate()) {
-            let row_list = row_obj.downcast::<PyList>().map_err(|_| {
-                PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "write_rows(): each row must be a list",
-                )
-            })?;
-            let is_header = write_header && r == 0;
-            let fmt = if is_header { head_fmt } else { data_fmt };
-            for (c, val) in row_list.iter().enumerate() {
-                let cv = classify(&val)?;
-                write_value(sheet, row_num, start_col + c as u16, &cv, fmt)
-                    .map_err(xlsx_err_to_pyerr)?;
-            }
-        }
-
-        Ok(())
+        guard(|| {
+            self.write_rows_impl(
+                py,
+                start_row,
+                start_col,
+                rows,
+                format,
+                header_format,
+                write_header,
+            )
+        })
     }
 
     // Writes an entire list-of-dicts dataset in a single Python->Rust
@@ -2497,111 +3192,18 @@ impl Worksheet {
         header_format: Option<&Format>,
         write_header: bool,
     ) -> PyResult<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
-
-        // write_records() always writes rows sequentially starting at
-        // start_row (optionally +1 for the header row) through
-        // start_row + records.len() (+1) - 1, so the whole range can be
-        // validated in one check up front instead of once per row --
-        // consistent with write_records() being the bulk/low-per-call-
-        // overhead path.
-        let header_rows = if write_header { 1 } else { 0 };
-        let last_row = start_row + header_rows + records.len() as u32 - 1;
-        self.check_row_order_range(start_row, last_row)?;
-
-        let headers: Vec<String> = match headers {
-            Some(h) => h,
-            None => {
-                let first = records.get_item(0)?;
-                let first_dict = first.downcast::<PyDict>().map_err(|_| {
-                    PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                        "write_records() expects a list of dicts, or an explicit `headers` list",
-                    )
-                })?;
-                first_dict
-                    .keys()
-                    .iter()
-                    .map(|k| k.extract::<String>())
-                    .collect::<PyResult<Vec<String>>>()?
-            }
-        };
-
-        // Single pass: borrow the worksheet once, then read each dict
-        // value and write it immediately. This avoids materializing a
-        // full Vec<Vec<CellValue>> copy of the dataset before writing
-        // (100k+ extra heap allocations for a 100k-row sheet) -- read
-        // and write are interleaved instead.
-        let data_fmt = format.map(|f| &f.inner);
-        let head_fmt = header_format.map(|f| &f.inner);
-
-        let wb_ref = self.workbook.borrow(py);
-        let mut wb = wb_ref
-            .inner
-            .try_borrow_mut()
-            .map_err(|_| reentrant_workbook_err())?;
-        let sheet = wb
-            .worksheet_from_index(self.index)
-            .map_err(xlsx_err_to_pyerr)?;
-
-        // dict.get_item(key) converts `key` to a Python object on
-        // every call (K: ToPyObject) -- passing a &str/&String there
-        // allocates a brand new PyUnicode object per lookup, which
-        // adds up to 500,000 allocations for a 100k-row x 5-col sheet.
-        // Building each header's Python string object once up front
-        // and reusing it removes that per-cell allocation.
-        let header_objs: Vec<Bound<'_, PyString>> =
-            headers.iter().map(|h| PyString::new_bound(py, h)).collect();
-
-        let mut row_cursor = start_row;
-        if write_header {
-            for (i, h) in headers.iter().enumerate() {
-                write_value(
-                    sheet,
-                    row_cursor,
-                    start_col + i as u16,
-                    &CellValue::Str(Cow::Borrowed(h.as_str())),
-                    head_fmt,
-                )
-                .map_err(xlsx_err_to_pyerr)?;
-            }
-            row_cursor += 1;
-        }
-
-        for record in records.iter() {
-            let dict = record.downcast::<PyDict>().map_err(|_| {
-                PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "write_records() expects every record to be a dict",
-                )
-            })?;
-
-            // NOTE: a "read via dict.values() when this record's key
-            // order matches headers" fast path was tried here and
-            // reverted. A length-only check silently misaligned columns
-            // when a same-length record had its keys in a different
-            // order (verified this really happens); fixing that
-            // required comparing actual key order too (via dict.iter(),
-            // since dict.keys()/dict.values() each materialize a new
-            // PyList per call and cost more than they saved). Once
-            // correct, it measured as a wash against the get_item path
-            // below (0.98-0.99x, i.e. not faster) -- the safety check
-            // costs about what the hash lookups it would have replaced
-            // cost. Not worth the added code complexity for no
-            // measured benefit.
-            for (i, key_obj) in header_objs.iter().enumerate() {
-                let value = dict.get_item(key_obj)?;
-                let cv = match value {
-                    Some(v) => classify(&v)?,
-                    None => CellValue::Blank,
-                };
-                write_value(sheet, row_cursor, start_col + i as u16, &cv, data_fmt)
-                    .map_err(xlsx_err_to_pyerr)?;
-            }
-            row_cursor += 1;
-        }
-
-        Ok(())
+        guard(|| {
+            self.write_records_impl(
+                py,
+                start_row,
+                start_col,
+                records,
+                headers,
+                format,
+                header_format,
+                write_header,
+            )
+        })
     }
 
     // Zero-copy bulk write from a Polars/Pandas/PyArrow object, via the
@@ -2622,7 +3224,7 @@ impl Worksheet {
     // col_fmts_owned below), not per cell, so it doesn't touch the fast
     // path's per-cell cost. Unknown column names raise ValueError before
     // any row is written.
-    #[pyo3(signature = (start_row, start_col, data, header_format=None, write_header=true, column_formats=None))]
+    #[pyo3(signature = (start_row, start_col, data, header_format=None, write_header=true, column_formats=None, index=None))]
     fn write_dataframe(
         &self,
         py: Python<'_>,
@@ -2632,294 +3234,20 @@ impl Worksheet {
         header_format: Option<&Format>,
         write_header: bool,
         column_formats: Option<&Bound<'_, PyDict>>,
+        index: Option<bool>,
     ) -> PyResult<()> {
-        let reader = arrow_stream_reader(data)?;
-        // schema() is available from RecordBatchReader before any batch is
-        // consumed, so the whole schema can still be validated up front
-        // without materialising the data.
-        let schema = reader.schema();
-        let field_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
-
-        // column_formats validation and extraction happens up front, same
-        // as the dtype checks below, so an unknown column name is
-        // reported before any row is written rather than partway through.
-        // The PyRef is only borrowed long enough to clone the underlying
-        // RustFormat out of it -- everything downstream works on owned
-        // RustFormat values, so there is no PyO3 lifetime to thread
-        // through the batch loop.
-        let mut requested_fmt_by_pos: Vec<Option<RustFormat>> =
-            (0..field_names.len()).map(|_| None).collect();
-        if let Some(cf) = column_formats {
-            let mut unknown: Vec<String> = Vec::new();
-            for (key, value) in cf.iter() {
-                let name: String = key.extract()?;
-                match field_names.iter().position(|n| n == &name) {
-                    Some(idx) => {
-                        let fmt_ref = value.extract::<PyRef<'_, Format>>()?;
-                        requested_fmt_by_pos[idx] = Some(fmt_ref.inner.clone());
-                    }
-                    None => unknown.push(name),
-                }
-            }
-            if !unknown.is_empty() {
-                unknown.sort();
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "write_dataframe(): column_formats has key(s) not present in \
-                     the dataframe: {}. Available columns: {}",
-                    unknown.join(", "),
-                    field_names.join(", ")
-                )));
-            }
-        }
-
-        // 0 = no special number format, 1 = date, 2 = datetime. Recorded
-        // alongside the existing type-check loop below rather than in a
-        // second pass over schema.fields().
-        let mut col_kind: Vec<u8> = Vec::with_capacity(field_names.len());
-
-        // Check every column's type up front so we fail with one clear
-        // error instead of partway through a partially-written sheet.
-        for field in schema.fields() {
-            match field.data_type() {
-                ArrowDataType::Int8
-                | ArrowDataType::Int16
-                | ArrowDataType::Int32
-                | ArrowDataType::Int64
-                | ArrowDataType::UInt8
-                | ArrowDataType::UInt16
-                | ArrowDataType::UInt32
-                | ArrowDataType::UInt64
-                | ArrowDataType::Float32
-                | ArrowDataType::Float64
-                | ArrowDataType::Utf8
-                | ArrowDataType::LargeUtf8
-                | ArrowDataType::Utf8View
-                | ArrowDataType::Boolean => col_kind.push(0),
-                ArrowDataType::Date32 | ArrowDataType::Date64 => col_kind.push(1),
-                // TimeUnit has exactly four variants, all handled by
-                // resolve_arrow_column, so the unit needs no check here.
-                // The timezone does: Excel has no concept of one, and
-                // silently shifting someone's timestamps by their UTC
-                // offset is the kind of error that only shows up much
-                // later. Warned once per column, at schema-validation
-                // time, so it costs nothing on the per-cell hot path.
-                ArrowDataType::Timestamp(_, tz) => {
-                    col_kind.push(2);
-                    if let Some(tz) = tz {
-                        let warn_cls = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
-                        PyErr::warn_bound(
-                            py,
-                            warn_cls.as_any(),
-                            &format!(
-                                "write_dataframe(): column '{}' is timezone-aware \
-                                 ({tz}); Excel has no timezone concept, so values \
-                                 are written as UTC wall-clock time. Convert with \
-                                 .dt.tz_convert(None) first to choose the offset \
-                                 yourself.",
-                                field.name()
-                            ),
-                            1,
-                        )?;
-                    }
-                }
-                other => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-                        "write_dataframe(): column '{}' has type {other:?}, \
-                         which isn't supported yet ({SUPPORTED_ARROW_TYPES})",
-                        field.name()
-                    )));
-                }
-            }
-        }
-
-        let head_fmt = header_format.map(|f| &f.inner);
-
-        // The number of rows is not knowable without consuming the stream,
-        // so only the starting row can be validated up front; the mark is
-        // advanced to the true last row once the stream is exhausted.
-        self.check_row_order(start_row)?;
-
-        // Temporal columns need a number format or Excel renders the raw
-        // serial. Built once for the whole call rather than per cell:
-        // rust_xlsxwriter dedupes identical formats in its xf table, so a
-        // per-cell Format would be correct but would allocate 100k times.
-        //
-        // column_formats merging happens here too, once per column
-        // rather than per batch or per cell: a column's dtype and its
-        // requested format are both fixed for the whole call, so the
-        // merged result is the same every time it would otherwise be
-        // recomputed. Merging means applying the dtype's number format
-        // on top of the user's format via the builder (set_num_format
-        // consumes and returns Self), not replacing one with the other
-        // -- a border and a date numFmtId are independent style axes in
-        // OOXML, so both survive in the same cellXf. This is the actual
-        // fix for the bug column_formats exists to solve: a column
-        // format applied via set_column_format()/set_column_range_format()
-        // loses to a cell's own number format under OOXML precedence
-        // rules, silently dropping borders on date/datetime columns.
-        // Merging into the per-cell format here sidesteps that rule
-        // entirely rather than tripping over it.
-        let col_fmts_owned: Vec<Option<RustFormat>> = col_kind
-            .iter()
-            .zip(requested_fmt_by_pos.into_iter())
-            .map(|(&kind, requested)| match (kind, requested) {
-                (0, None) => None,
-                (1, None) => Some(RustFormat::new().set_num_format("yyyy-mm-dd")),
-                (2, None) => Some(RustFormat::new().set_num_format("yyyy-mm-dd hh:mm:ss")),
-                (0, Some(f)) => Some(f),
-                // The caller's own number format wins; the default is only
-                // filled in when their Format doesn't set one (issue #60).
-                (1, Some(f)) if !has_num_format(&f) => Some(f.set_num_format("yyyy-mm-dd")),
-                (2, Some(f)) if !has_num_format(&f) => {
-                    Some(f.set_num_format("yyyy-mm-dd hh:mm:ss"))
-                }
-                (1 | 2, Some(f)) => Some(f),
-                _ => unreachable!("col_kind only ever holds 0, 1, or 2"),
-            })
-            .collect();
-
-        let mut row_cursor = start_row;
-        let mut started = false;
-        let mut warned_big_int = false;
-
-        for batch in reader {
-            let batch: RecordBatch = batch.map_err(to_pyerr)?;
-
-            // Borrowed per batch rather than once for the whole call. Pulling
-            // the next batch runs the producer's callback, which for a
-            // Python-implemented reader can execute arbitrary Python; holding
-            // the workbook borrow across that would turn any re-entrant access
-            // into an avoidable error. Re-borrowing costs one lookup per
-            // batch, not per cell.
-            let wb_ref = self.workbook.borrow(py);
-            let mut wb = wb_ref
-                .inner
-                .try_borrow_mut()
-                .map_err(|_| reentrant_workbook_err())?;
-            let sheet = wb
-                .worksheet_from_index(self.index)
-                .map_err(xlsx_err_to_pyerr)?;
-
-            // Written on the first batch rather than before the loop, so a
-            // producer that yields no batches at all still writes nothing --
-            // matching the previous behaviour of returning early when the
-            // collected Vec was empty.
-            if !started {
-                started = true;
-                if write_header {
-                    for (i, name) in field_names.iter().enumerate() {
-                        write_value(
-                            sheet,
-                            row_cursor,
-                            start_col + i as u16,
-                            &CellValue::Str(Cow::Borrowed(name.as_str())),
-                            head_fmt,
-                        )
-                        .map_err(xlsx_err_to_pyerr)?;
-                    }
-                    row_cursor += 1;
-                }
-            }
-
-            let batch = &batch;
-            // The schema was validated up front from the reader's declared
-            // schema, so a failure here means a batch's actual column type
-            // disagrees with what the producer declared. By this point rows
-            // may already be on the sheet, which makes the failure
-            // unrecoverable: re-raise it as RuntimeError rather than the
-            // TypeError resolve_arrow_column() produces, so that callers
-            // which treat TypeError as "unsupported type, retry another way"
-            // -- notably dataframe.py's per-cell fallback -- do not silently
-            // re-write the same rows and duplicate them.
-            let columns: Vec<ArrowColumn<'_>> = match (0..batch.num_columns())
-                .map(|c| resolve_arrow_column(batch.column(c).as_ref()))
-                .collect::<PyResult<Vec<_>>>()
-            {
-                Ok(cols) => cols,
-                Err(e) => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "write_dataframe(): a record batch's column type disagrees with \
-                         the stream's declared schema after {} row(s) had already been \
-                         written. The worksheet is now partially written and this call \
-                         cannot be safely retried. Underlying error: {e}",
-                        row_cursor.saturating_sub(start_row)
-                    )));
-                }
-            };
-
-            // Column formats (including any column_formats merge) were
-            // computed once before this loop, keyed by position -- same
-            // for every batch, since a column's dtype and requested
-            // format don't change mid-stream. This replaces what used to
-            // be a per-batch match on each column's resolved ArrowColumn
-            // variant with a cheap reference lookup, so the inner
-            // per-cell loop below is untouched either way: passing
-            // column_formats adds work before the batch loop, not inside
-            // it.
-            let col_fmts: Vec<Option<&RustFormat>> =
-                col_fmts_owned.iter().map(|f| f.as_ref()).collect();
-
-            // Int64/UInt64 values beyond 2**53 can't be stored exactly in
-            // Excel. min/max are vectorised, so this is cheap next to the
-            // per-cell writes; warn once per write_dataframe() call.
-            if !warned_big_int {
-                let unsafe_int = columns.iter().any(|c| match c {
-                    ArrowColumn::Int64(a) => {
-                        arrow::compute::min(*a).is_some_and(|v| (v as f64) < -MAX_SAFE_INT)
-                            || arrow::compute::max(*a).is_some_and(|v| (v as f64) > MAX_SAFE_INT)
-                    }
-                    ArrowColumn::UInt64(a) => {
-                        arrow::compute::max(*a).is_some_and(|v| (v as f64) > MAX_SAFE_INT)
-                    }
-                    _ => false,
-                });
-                if unsafe_int {
-                    warned_big_int = true;
-                    Python::with_gil(|py| warn_unsafe_ints(py, "write_dataframe(): a column"))?;
-                }
-            }
-
-            for r in 0..batch.num_rows() {
-                for (c, col) in columns.iter().enumerate() {
-                    let cv = arrow_cell_value(col, r);
-                    // A null Arrow value stays genuinely absent from the
-                    // sheet, even when this column has a column_formats
-                    // entry. Before this check existed, a null in a
-                    // formatted column reached write_value() with
-                    // Some(fmt), which matches its Blank+Some(fmt) arm
-                    // and calls write_blank() -- materializing a cell
-                    // whose only purpose was to carry the format. That
-                    // arm is correct and stays as-is for the single-cell
-                    // APIs (write(), write_row(), write_records(), ...),
-                    // where an explicit None paired with a format is the
-                    // caller asking for a formatted blank cell on
-                    // purpose. A null in a dataframe column is a
-                    // different thing -- an absent value, not a request
-                    // for a styled blank -- so the skip is scoped to
-                    // this loop rather than to write_value() itself.
-                    //
-                    // On sparse wide data (the normal shape for survey
-                    // exports, where most variables are not asked of
-                    // most respondents) skipping nulls here is not a
-                    // minor saving: a 76,480-column sheet with ~115
-                    // populated cells per row was materializing all
-                    // 16,000 cells per row on the grid sheets, at 29x
-                    // the file size and 84x the write time.
-                    if matches!(cv, CellValue::Blank) {
-                        continue;
-                    }
-                    let col_num = start_col + c as u16;
-                    write_value(sheet, row_cursor, col_num, &cv, col_fmts[c])
-                        .map_err(|e| arrow_write_err(&cv, &field_names[c], r, e))?;
-                }
-                row_cursor += 1;
-            }
-        }
-
-        // row_cursor now sits one past the last row written.
-        self.advance_row_mark(row_cursor.saturating_sub(1));
-
-        Ok(())
+        guard(|| {
+            self.write_dataframe_impl(
+                py,
+                start_row,
+                start_col,
+                data,
+                header_format,
+                write_header,
+                column_formats,
+                index,
+            )
+        })
     }
 
     // Applies a conditional formatting rule to a cell range. Accepts any
@@ -3359,6 +3687,7 @@ impl Worksheet {
     // ---- NaN / infinity display strings ----
 
     fn set_nan_value(&self, py: Python<'_>, value: &str) -> PyResult<()> {
+        self.nonfinite.set(self.nonfinite.get() | NF_NAN);
         self.with_sheet(py, |sheet| {
             sheet.set_nan_value(value);
             Ok(())
@@ -3366,6 +3695,7 @@ impl Worksheet {
     }
 
     fn set_infinity_value(&self, py: Python<'_>, value: &str) -> PyResult<()> {
+        self.nonfinite.set(self.nonfinite.get() | NF_INF);
         self.with_sheet(py, |sheet| {
             sheet.set_infinity_value(value);
             Ok(())
@@ -3373,6 +3703,7 @@ impl Worksheet {
     }
 
     fn set_neg_infinity_value(&self, py: Python<'_>, value: &str) -> PyResult<()> {
+        self.nonfinite.set(self.nonfinite.get() | NF_NEG_INF);
         self.with_sheet(py, |sheet| {
             sheet.set_neg_infinity_value(value);
             Ok(())
@@ -3481,6 +3812,9 @@ impl Worksheet {
 
     // Horizontal page breaks, given as the row numbers to break above.
     fn set_page_breaks(&self, py: Python<'_>, breaks: Vec<u32>) -> PyResult<()> {
+        // Upstream strips 0 (a break "above row 0" is meaningless) and then
+        // unwraps the last element, so [0] -- all zeros -- used to panic.
+        let breaks: Vec<u32> = breaks.into_iter().filter(|b| *b != 0).collect();
         self.with_sheet(py, |sheet| {
             sheet.set_page_breaks(&breaks)?;
             Ok(())
@@ -3490,6 +3824,7 @@ impl Worksheet {
     // Vertical page breaks. Note upstream takes u32 column numbers here,
     // not the u16 used elsewhere.
     fn set_vertical_page_breaks(&self, py: Python<'_>, breaks: Vec<u32>) -> PyResult<()> {
+        let breaks: Vec<u32> = breaks.into_iter().filter(|b| *b != 0).collect();
         self.with_sheet(py, |sheet| {
             sheet.set_vertical_page_breaks(&breaks)?;
             Ok(())
@@ -3569,10 +3904,26 @@ impl Worksheet {
     ) -> PyResult<()> {
         let cv = classify(value)?;
         self.check_row_order_range(first_row, last_row)?;
+        check_area_cost(
+            py,
+            "merge_range()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            160,
+        )?;
         let default_fmt = RustFormat::new();
         let fmt: &RustFormat = format.map(|f| &f.inner).unwrap_or(&default_fmt);
         self.with_sheet(py, |sheet| {
-            merge_value(sheet, first_row, first_col, last_row, last_col, &cv, fmt)
+            merge_value(
+                sheet,
+                first_row,
+                first_col,
+                last_row,
+                last_col,
+                &cv,
+                fmt,
+                self.nonfinite.get(),
+            )
         })
     }
 
@@ -3880,6 +4231,13 @@ impl Worksheet {
         format: Option<&Format>,
     ) -> PyResult<()> {
         self.check_row_order(first_row)?;
+        check_area_cost(
+            py,
+            "write_array_formula()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            150,
+        )?;
         self.with_sheet(py, |sheet| {
             match format {
                 Some(f) => sheet.write_array_formula_with_format(
@@ -3906,6 +4264,13 @@ impl Worksheet {
         format: Option<&Format>,
     ) -> PyResult<()> {
         self.check_row_order(first_row)?;
+        check_area_cost(
+            py,
+            "write_dynamic_array_formula()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            150,
+        )?;
         self.with_sheet(py, |sheet| {
             match format {
                 Some(f) => sheet.write_dynamic_array_formula_with_format(
@@ -4637,6 +5002,13 @@ impl Worksheet {
         // add_table() anchored above the current high-water mark would be
         // accepted here and quietly produce a damaged .xlsx.
         self.check_row_order_range(first_row, last_row)?;
+        check_area_cost(
+            py,
+            "add_table()",
+            u64::from(last_row.abs_diff(first_row)) + 1,
+            u64::from(last_col.abs_diff(first_col)) + 1,
+            55,
+        )?;
         let t = table.inner.clone();
         self.with_sheet(py, |sheet| {
             sheet
@@ -4798,6 +5170,7 @@ impl Workbook {
                 index,
                 constant_memory: streaming,
                 min_allowed_row: Cell::new(0),
+                nonfinite: Cell::new(0),
             },
         )
     }
@@ -4828,6 +5201,7 @@ impl Workbook {
                 index,
                 constant_memory: false,
                 min_allowed_row: Cell::new(0),
+                nonfinite: Cell::new(0),
             },
         )
     }
@@ -4884,7 +5258,10 @@ impl Workbook {
         // open the file as a zip).
         let workbook: &mut RustWorkbook = &mut guard;
         let buf: Vec<u8> = py
-            .allow_threads(move || workbook.save_to_buffer())
+            .allow_threads(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workbook.save_to_buffer()))
+            })
+            .map_err(panic_to_pyerr)?
             .map_err(xlsx_err_to_pyerr)?;
         let buf = patch_row_heights(buf, &self.exact_row_heights.borrow())?;
         std::fs::write(path, buf).map_err(|e| {
@@ -4913,7 +5290,10 @@ impl Workbook {
             .map_err(|_| reentrant_workbook_err())?;
         let workbook: &mut RustWorkbook = &mut guard;
         let buf: Vec<u8> = py
-            .allow_threads(move || workbook.save_to_buffer())
+            .allow_threads(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workbook.save_to_buffer()))
+            })
+            .map_err(panic_to_pyerr)?
             .map_err(xlsx_err_to_pyerr)?;
         let buf = patch_row_heights(buf, &self.exact_row_heights.borrow())?;
         Ok(PyBytes::new_bound(py, &buf).unbind())
@@ -10234,8 +10614,18 @@ impl PivotTable {
     }
 }
 
+/// Test hook (private; not part of the public API): panics inside the same
+/// guard every worksheet call goes through, so the panic-to-exception
+/// mapping can be tested without needing a real upstream bug.
+#[pyfunction]
+fn _trigger_panic(message: &str) -> PyResult<()> {
+    let message = message.to_string();
+    guard(move || -> PyResult<()> { panic!("{}", message) })
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(_trigger_panic, m)?)?;
     m.add_class::<Workbook>()?;
     m.add_class::<Worksheet>()?;
     m.add_class::<Format>()?;

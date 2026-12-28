@@ -1,0 +1,26 @@
+name: Security audit
+
+# Checks Cargo.lock against the RustSec advisory database. Dependencies age
+# even when nobody touches the repo, so this also runs every Monday.
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  push:
+    branches: [ main ]
+    paths: [ 'Cargo.lock', 'Cargo.toml', '.cargo/audit.toml', '.github/workflows/audit.yml' ]
+  pull_request:
+    paths: [ 'Cargo.lock', 'Cargo.toml', '.cargo/audit.toml', '.github/workflows/audit.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: write        # the action reports its result as a check run
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: rustsec/audit-check@v2
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}

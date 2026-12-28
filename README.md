@@ -253,14 +253,9 @@ ws.write_url(7, 0, "https://github.com/Godse4ever/rvgsrust-xlsxwriter",
 `write_error(row, col, error_code, format=None)` writes a genuine
 Excel error-typed cell -- `#DIV/0!`, `#N/A`, `#NAME?`, `#NULL!`,
 `#NUM!`, `#REF!`, `#VALUE!`, or `#GETTING_DATA` -- not a string that
-merely looks like one. This is different from
-`Worksheet.set_nan_value()`/`set_infinity_value()`/
-`set_neg_infinity_value()`: those substitute a *string* for an
-unrepresentable float (upstream's own NaN/Inf mechanism), so a
-number-typed write with `float("nan")` always ends up as a string
-cell, never a true error cell, no matter what value those are
-configured with. `write_error()` is the only way to get a cell that
-Excel and readers like openpyxl recognize as `data_type == "e"`.
+merely looks like one. For NaN and infinity see
+[NaN and infinity](#nan-and-infinity) below; `write_error()` is the way to
+write any other error code on purpose.
 
 ```python
 bold_format = wb.add_format().set_bold()
@@ -463,9 +458,63 @@ table = pa.table({"id": [1, 2, 3], "name": ["Alice", "Bob", "Carol"]})
 ws.write_dataframe(0, 0, table, header_format=header_fmt)
 ```
 
-**Current type support:** `int8`/`int16`/`int32`/`int64`, `uint8`/`uint16`/`uint32`/`uint64`, `float32`/`float64`, `string`/`utf8`, `large_utf8`, `utf8view` (Polars default), `bool`, `date32`/`date64`, and `timestamp` in all four units (`s`/`ms`/`us`/`ns` -- `ns` is pandas' default `datetime64[ns]`).
+### Column types
 
-Date and timestamp columns are written as real Excel dates with a `yyyy-mm-dd` / `yyyy-mm-dd hh:mm:ss` number format applied automatically, rather than as raw serial numbers. Timezone-aware timestamps are written as UTC wall-clock time (Excel has no timezone concept) and emit a `UserWarning`; call `.dt.tz_convert(None)` first if you want to choose the offset yourself.
+| Arrow / Polars / pandas type | Written as |
+|---|---|
+| `int8` ... `int64`, `uint8` ... `uint64` | number (integers beyond 2**53 warn: Excel stores 64-bit floats) |
+| `float16`, `float32`, `float64` | number (see [NaN and infinity](#nan-and-infinity)) |
+| `decimal128`, `decimal256` (Polars `Decimal`) | number |
+| `string`, `large_string`, `string_view` | text |
+| categorical / dictionary (pandas `category`, Polars `Categorical` / `Enum`) | the category values, as whatever type they are (text, numbers, dates) |
+| `bool` | TRUE / FALSE |
+| `date32`, `date64` | date, formatted `yyyy-mm-dd` |
+| `timestamp[s\|ms\|us\|ns]` | date-time, formatted `yyyy-mm-dd hh:mm:ss` (timezone-aware values are written as UTC wall-clock time and warn; `.dt.tz_convert(None)` first to choose the offset) |
+| `time32`, `time64` | time of day, formatted `hh:mm:ss` |
+| `duration[s\|ms\|us\|ns]` (pandas `Timedelta`) | elapsed time, formatted `[h]:mm:ss` so 30 hours does not wrap to 06:00 |
+| `null` | empty cells |
+
+Dates, times and durations are real Excel values with a number format applied
+automatically, not raw serial numbers; a `Format` you pass in `column_formats`
+is kept, and its own number format wins over the default.
+
+Types with no Excel representation -- binary, list, struct, map, interval and
+union columns -- raise `TypeError` *before anything is written*, naming the
+column. `write_pandas_dataframe()` / `write_polars_dataframe()` fall back to
+writing such cells as their `str()` text instead.
+
+### NaN and infinity
+
+Excel has no NaN or infinity, so they are stored like this, everywhere (`write()`,
+`write_row()`, DataFrames from pandas, Polars or Arrow):
+
+| Value | Cell |
+|---|---|
+| `NaN` (and pandas `NA` / `NaT`, Polars `null`) | empty -- NaN means "missing", as pandas writes it |
+| `+inf`, `-inf` | the Excel error `#NUM!` (numeric-typed, visible, and what Excel itself shows for overflow) |
+
+If you would rather have text, choose it per worksheet; your choice always wins
+over the default:
+
+```python
+ws.set_nan_value("n/a")
+ws.set_infinity_value("+inf")
+ws.set_neg_infinity_value("-inf")
+```
+
+### The pandas index
+
+`write_dataframe()` and `write_pandas_dataframe()` take `index`:
+
+```python
+ws.write_dataframe(0, 0, df)                 # default: named index levels become columns,
+                                             # unnamed ones (leftovers of filtering/sorting) are dropped
+ws.write_dataframe(0, 0, df, index=True)     # every level; unnamed ones are headed "index", "level_1", ...
+ws.write_dataframe(0, 0, df, index=False)    # no index at all
+```
+
+A default `RangeIndex` is never copied or written. `index=True` on a Polars or
+Arrow table (which have no index) raises `ValueError`.
 
 ---
 
@@ -1215,9 +1264,6 @@ deliberate design win.
 - **`set_stop_if_true()` does nothing on data bars, color scales and icon sets, and warns.** Excel itself has no "Stop If True" for these (Microsoft: the check box can't be selected for a rule that formats with a data bar, color scale or icon set), so `rust_xlsxwriter` 0.105+ never writes it for them and neither does this package. The call is accepted for symmetry and raises a `UserWarning` instead of failing silently. All other conditional format types support it. (0.3.x wrote it for the classic icon sets; Excel ignored it.)
 - **Pivot tables are built by Excel on open.** The computed pivot data isn't stored in the file, so previewers and libraries that don't refresh pivots show an empty one.
 - **Integers beyond 2**53 lose digits** (Excel stores numbers as 64-bit floats). A warning is raised; convert long IDs to strings if you need every digit.
-- **NaN / Infinity** written via `write()` or from Polars/Arrow float columns appear as the text `NAN` / `INF`, because Excel has no NaN. pandas NaN is written as a blank cell. Replace NaN with `None` first if you want blanks everywhere.
-- **Fast DataFrame path supports** ints, floats, strings, bool, date and timestamp columns. Categorical, Decimal, Time, Duration, Binary and Null columns raise `TypeError` from `Worksheet.write_dataframe()` and use the (slower) per-cell fallback in `write_pandas_dataframe()` / `write_polars_dataframe()`.
-- **pandas index:** a non-range index may be written as an extra column (`__index_level_0__` for an unnamed one) by `write_dataframe()`; use `df.reset_index(drop=True)` first to avoid it.
 - **Unrecognised Python objects** (bytes, lists, dicts, sets, complex) are written as their `str()` text. Timezone-aware timestamps are written as UTC wall-clock time (with a warning).
 - **`set_automatic_axis()` and `set_text_axis()` share one flag**, exactly as upstream defines them, and the XML written depends on the axis type (see the method docstrings).
 

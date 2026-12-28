@@ -153,3 +153,23 @@ def test_python_version_floor_is_consistent_everywhere():
     assert "Python 3.9+" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     ci = (ROOT / ".github/workflows/CI.yml").read_text(encoding="utf-8")
     assert "python: '3.9'" in ci and "python: '3.8'" not in ci
+
+
+def test_nan_infinity_and_index_claims_in_the_guide():
+    """MIGRATION.md: NaN is an empty cell, infinity is #NUM!, set_*_value
+    restores text, and write_dataframe/write_pandas_dataframe take `index`."""
+    wb = Workbook()
+    ws = wb.add_worksheet()
+    ws.write_row(0, 0, [float("nan"), float("inf")])
+    ws2 = wb.add_worksheet()
+    ws2.set_nan_value("NAN")
+    ws2.set_infinity_value("INF")
+    ws2.write_row(0, 0, [float("nan"), float("inf")])
+    book = openpyxl.load_workbook(io.BytesIO(wb.save_to_buffer()), data_only=True)
+    a, b = book.worksheets
+    assert a["A1"].value is None and (a["B1"].data_type, a["B1"].value) == ("e", "#NUM!")
+    assert (b["A1"].value, b["B1"].value) == ("NAN", "INF")
+    assert "index=None" in str(core.Worksheet.write_dataframe.__text_signature__)
+    import inspect
+    from rvgsrust_xlsxwriter.dataframe import write_pandas_dataframe
+    assert "index" in inspect.signature(write_pandas_dataframe).parameters

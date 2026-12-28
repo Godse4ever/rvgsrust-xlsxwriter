@@ -1,4 +1,6 @@
 """DataFrame support tests."""
+import io
+import openpyxl
 import pytest
 from rvgsrust_xlsxwriter import Workbook
 from rvgsrust_xlsxwriter.dataframe import write_polars_dataframe, write_pandas_dataframe
@@ -67,7 +69,6 @@ try:
 except ImportError:
     HAS_PYARROW = False
 
-import openpyxl
 
 
 def _load(path=TEST_FILE):
@@ -418,17 +419,22 @@ def test_pre_1900_date_raises_valueerror_naming_column():
 
 
 @requires_pyarrow
-def test_still_unsupported_type_raises_typeerror():
-    import decimal
-
+def test_types_with_no_excel_representation_raise_typeerror_before_writing_anything():
+    """Decimal, categorical, time, duration, null and float16 are supported;
+    binary, nested, interval and union columns have no Excel form."""
     table = pa.table({
-        "amount": pa.array([decimal.Decimal("1.50")], type=pa.decimal128(10, 2))
+        "ok": pa.array([1, 2]),
+        "blob": pa.array([b"\x00", b"\x01"]),
     })
+    wb = Workbook()
+    ws = wb.add_worksheet()
     with pytest.raises(TypeError) as exc:
-        _roundtrip(table)
+        ws.write_dataframe(0, 0, table)
     msg = str(exc.value)
-    assert "amount" in msg
-    assert "date32" in msg  # the supported-types list is included
+    assert "blob" in msg and "no Excel representation" in msg
+    assert "decimal128" in msg and "date32" in msg      # the supported-types list is included
+    # rejected during schema validation: not even the good column was written
+    assert openpyxl.load_workbook(io.BytesIO(wb.save_to_buffer())).active["A1"].value is None
 
 
 # ---------------------------------------------------------------------

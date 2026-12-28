@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > Upgrading from 0.3.x? See [MIGRATION.md](MIGRATION.md) for every behaviour, signature and type change in one place.
 
+## [0.6.0]
+
+Found by a second audit: fuzzing every public method with adversarial arguments, a dependency-advisory check, and a review of the packaging and workflows.
+
+### Changed (behaviour)
+- **NaN and infinity.** `NaN` is now an empty cell everywhere (`write()`, `write_row()`, Polars/Arrow float columns; pandas already did this), and `+inf` / `-inf` are the Excel error `#NUM!`. Before, upstream wrote the *text* "NAN" / "INF" into number columns. `set_nan_value()`, `set_infinity_value()` and `set_neg_infinity_value()` still work and always win over the new defaults.
+- **pandas index.** An unnamed non-range index no longer leaks in as an `__index_level_0__` column (and was inconsistently ignored for some index types). Named index levels still become columns. New `index=None | True | False` argument on `write_dataframe()` and `write_pandas_dataframe()`.
+
+### Added
+- **DataFrame column types.** `write_dataframe()` now writes categorical/dictionary columns (decoded), `decimal128`/`decimal256`, `time32`/`time64` (real times, `hh:mm:ss`), `duration` (real elapsed times, `[h]:mm:ss`, so 30 hours does not wrap), `null` and `float16` columns instead of raising `TypeError`. Binary, list, struct, map, interval and union columns have no Excel representation and still raise `TypeError`, now with a message that says so, before anything is written.
+
+### Fixed
+- **A hard process abort.** `add_table()`, `merge_range()`, `write_array_formula()` and `write_dynamic_array_formula()` reserve every cell of their range up front (about 55, 160 and 150 bytes per cell). A range such as a whole column block asked for gigabytes at once and killed the Python process (`SIGABRT`, no exception) or hung. Estimated memory of 32 GB or more is now refused with a `ValueError` naming the size; 2 GB or more emits a `UserWarning`. Conditional formats, validations and autofilters are constant-time and unaffected.
+- **A panic from upstream.** `set_page_breaks([0])` / `set_vertical_page_breaks([0])` (only zeros) panicked inside rust_xlsxwriter. Zeros are now dropped before the call, as upstream intends.
+- **Panics are now ordinary exceptions.** A Rust panic used to surface as `pyo3_runtime.PanicException`, which derives from `BaseException`, so `except Exception` did not catch it. Panics in worksheet calls, the bulk writers (`write_rows`, `write_records`, `write_dataframe`) and saving are now `OSError` for I/O failures (for example a full disk during a streaming write) and `RuntimeError` otherwise.
+- A stray 5 KB Excel file named `x` had been committed to the repository root (it shipped in the source distribution). Removed; tests now run in a scratch directory and a test fails if a stray workbook is ever tracked again.
+
+### Changed
+- **Dependencies:** `arrow` 54 -> 58 (fixes RUSTSEC-2026-0442, an out-of-bounds read on run-end-encoded arrays; this package already rejected such columns during schema validation), with `arrow`'s unused default features (CSV, JSON, IPC) disabled. That removes 16 crates including `serde_json` (three advisories) and shrinks the build. The 9.45M-cell DataFrame benchmark is about 25% faster (8.2s -> 6.2s).
+- CI runs with read-only `GITHUB_TOKEN` permissions by default.
+
+### Added
+- A weekly RustSec dependency audit (`.github/workflows/audit.yml`, `.cargo/audit.toml`) and Dependabot for Cargo and GitHub Actions. Two `pyo3` advisories are explicitly ignored because this crate never calls the affected functions; a test re-checks that.
+
+### Known / deferred
+- `pyo3` is still 0.22. Moving to a release that fixes RUSTSEC-2025-0020 and RUSTSEC-2026-0177 (>= 0.29) requires making `Workbook` and `Worksheet` thread-safe (`Send + Sync`), which is a redesign of how they hold state, so it is deliberately a separate change.
+
 ## [0.5.1]
 
 ### Added
