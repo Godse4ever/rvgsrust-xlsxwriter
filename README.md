@@ -1188,6 +1188,39 @@ It carries the same restrictions as `constant_memory` (rows written in
 order) and gets the same fail-loudly row-order guard. The two are
 alternatives; passing both raises `ValueError`.
 
+### Streaming to a file-like object
+
+`save_to_writer_start(writer)` sends the workbook to any object with a
+`write(bytes)` method **while you are still adding rows**, so a large report
+can be streamed to a web client (or a socket, or a file) without ever holding
+it in memory:
+
+```python
+import io
+out = io.BytesIO()                       # or an open file, or an HTTP response
+wb = Workbook()
+wb.save_to_writer_start(out)             # before adding streaming worksheets
+ws = wb.add_worksheet("Data", streaming=True)
+for r in range(100_000):
+    ws.write_row(r, 0, [r, f"row {r}"])
+wb.add_worksheet("Notes", streaming=True, low_memory=True).write(0, 0, "done")
+wb.save_to_writer_finish()               # writes the rest; `out` now holds a complete .xlsx
+```
+
+Streaming worksheets follow the same row-by-row rules as `constant_memory`
+(rows in order, layout settings before the first cell), and adding the next
+streaming worksheet finishes the previous one. `use_zip_large_file()` and
+`add_vba_project()` must come before `save_to_writer_start()`;
+`close()` / `save_to_buffer()` can't be mixed with a streaming save. A writer
+that raises (a closed socket) surfaces as `OSError`.
+
+### Warnings go to `logging`
+
+When `rust_xlsxwriter` ignores or adjusts something -- for example a zoom
+outside 10-400 -- it now reports it through Python's `logging` (logger names
+such as `rust_xlsxwriter.worksheet`, level WARNING) instead of printing to
+stderr, so services and notebooks can capture, filter and test it.
+
 ### When `constant_memory` helps
 
 `constant_memory=True` flushes rows to disk as they're written instead of
@@ -1269,7 +1302,7 @@ deliberate design win.
 
 ## API Parity
 
-The package wraps **rust_xlsxwriter 0.106.0** (the current release) and is
+The package wraps **rust_xlsxwriter 0.107.0** (the current release) and is
 checked against it method by method; [MISSING.md](MISSING.md) records the
 result and how each upstream name maps to a Python one. Every user-facing
 capability of the crate is exposed, with these deliberate differences:

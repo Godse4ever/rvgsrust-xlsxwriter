@@ -197,11 +197,19 @@ class Workbook:
     def __enter__(self) -> "Workbook": ...
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None: ...
     def add_worksheet(
-        self, name: Optional[str] = None, constant_memory: bool = False, low_memory: bool = False
+        self, name: Optional[str] = None, constant_memory: bool = False,
+        low_memory: bool = False, streaming: bool = False,
     ) -> "Worksheet":
-        """constant_memory and low_memory are alternative streaming modes
-        (rows must be written in order); passing both raises ValueError."""
+        """Row-by-row modes (rows must be written in order): constant_memory,
+        low_memory, and streaming (data goes straight to the writer given to
+        save_to_writer_start()). constant_memory is an alternative to the
+        others; low_memory + streaming together is allowed."""
         ...
+    def save_to_writer_start(self, writer: Any) -> None:
+        """Begin a streaming save into `writer` (any object with write(bytes)).
+        Call before adding streaming worksheets, then save_to_writer_finish()."""
+        ...
+    def save_to_writer_finish(self) -> None: ...
     def add_chartsheet(self) -> "Worksheet":
         """Returns the same Worksheet type as add_worksheet() -- a
         chartsheet is a worksheet consisting of only a single chart.

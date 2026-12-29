@@ -1,6 +1,6 @@
-# API parity vs rust_xlsxwriter 0.106.0
+# API parity vs rust_xlsxwriter 0.107.0
 
-**Status: complete.** Every user-facing capability of rust_xlsxwriter 0.106.0
+**Status: complete.** Every user-facing capability of rust_xlsxwriter 0.107.0
 (the current release) is exposed. The table below is the whole story of where
 upstream names differ from the Python ones; nothing else is outstanding.
 Checked method by method against the crate source, and again by running every
@@ -21,6 +21,7 @@ changelog item from 0.98.2 to 0.106.0 through the Python API (see
 | `set_freeze_panes` | `freeze_panes` |
 | `insert_chart_with_offset`, `insert_checkbox_with_format` | `insert_chart(..., x_offset, y_offset)`, `insert_checkbox(..., format)` |
 | `add_worksheet_with_constant_memory` / `_with_low_memory` | `add_worksheet(constant_memory=True)` / `add_worksheet(low_memory=True)` |
+| `add_worksheet_with_streaming` / `_with_low_memory_streaming`, `save_to_writer_start` / `_finish` | `add_worksheet(streaming=True)` / `add_worksheet(streaming=True, low_memory=True)`, `save_to_writer_start(writer)` / `save_to_writer_finish()` (writer = any object with `write(bytes)`) |
 | `add_vba_project_with_signature` | `add_vba_project(path, signature=)` |
 | `add_chartsheet` | `add_chartsheet()` (returns a `Worksheet`) |
 | `Chart::new_column()` etc. | `Chart("column")` |

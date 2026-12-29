@@ -66,6 +66,8 @@ add_table / merge_range / array formula  process abort (SIGABRT) or      ValueEr
 Rust panic inside a worksheet call or     pyo3_runtime.PanicException   RuntimeError (internal error) or
   while saving                            (a BaseException)             OSError (I/O such as disk full)
 set_page_breaks([0])                      PanicException                no-op (zeros are ignored)
+warnings from rust_xlsxwriter (e.g.       printed to stderr             Python logging, logger
+  set_zoom(5) outside 10-400)                                            "rust_xlsxwriter.worksheet", WARNING
 ```
 
 **How to restore the old behaviour**
@@ -78,6 +80,7 @@ set_page_breaks([0])                      PanicException                no-op (z
 - *autofit:* there is no switch; the new widths are the correct ones. Pin a
   width with `set_column_width()` where layout must not move.
 - *NaN / infinity as text:* `ws.set_nan_value("NAN")`, `ws.set_infinity_value("INF")`, `ws.set_neg_infinity_value("-INF")` restore the old strings per worksheet (these settings always win over the new defaults).
+- *stderr warnings:* `logging.getLogger("rust_xlsxwriter")` is the place to attach a handler or raise the level; with no handler configured Python's default last-resort handler still prints WARNING records to stderr.
 - *Index column back:* `index=True` (every level) when calling `write_dataframe()` / `write_pandas_dataframe()`.
 
 **`set_stop_if_true()` on data bars, color scales and icon sets.** Excel has no
@@ -104,7 +107,7 @@ All additive: every existing call keeps working.
 
 | API | New |
 |---|---|
-| `Workbook.add_worksheet(name, constant_memory)` | `+ low_memory=False` (mutually exclusive with `constant_memory`) |
+| `Workbook.add_worksheet(name, constant_memory)` | `+ low_memory=False, streaming=False` (`constant_memory` excludes the others; `low_memory` + `streaming` is allowed) |
 | `Worksheet.autofit()` | `+ max_width=None` (pixels) |
 | `Workbook.add_vba_project(path)` | `+ signature=None` |
 | `Workbook.set_properties(title, author, subject, keywords, comments)` | `+ manager, company, category, status, hyperlink_base, creation_datetime, custom` |
@@ -115,7 +118,7 @@ New in 0.5.0 (no old equivalent): `Image`, `ShapeFont`, `ShapeFormat`,
 `PivotTableValueField`; `Workbook.add_custom_ui`, `set_zip_compression_level`,
 `set_calculation_mode`, `set_tab_ratio`; `Worksheet.add_pivot_table`,
 `write_array_formula`, `write_dynamic_array_formula`, `write_dynamic_formula`,
-`write_columns`, `set_formula_result`, `set_formula_result_default`,
+`write_columns`, `save_to_writer_start` / `save_to_writer_finish` (streaming), `set_formula_result`, `set_formula_result_default`,
 `set_hidden_zeroes`, `set_very_hidden`, `set_default_format`, ... (the full
 list is in CHANGELOG.md, 0.4.0 - 0.5.0).
 

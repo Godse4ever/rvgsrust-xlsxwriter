@@ -423,6 +423,11 @@ fn xlsx_err_to_pyerr(e: rust_xlsxwriter::XlsxError) -> PyErr {
         rust_xlsxwriter::XlsxError::IoError(io_err) => {
             PyErr::new::<pyo3::exceptions::PyOSError, _>(io_err.to_string())
         }
+        // A failing writer (closed socket, full disk) surfaces from the zip
+        // layer as ZipError::Io; it is an I/O failure like IoError, so OSError.
+        rust_xlsxwriter::XlsxError::ZipError(zip::result::ZipError::Io(io_err)) => {
+            PyErr::new::<pyo3::exceptions::PyOSError, _>(io_err.to_string())
+        }
         // Temp dir problems are environmental (permissions, disk), not bad
         // input, so they are OSError like IoError; the message names the dir.
         e @ rust_xlsxwriter::XlsxError::TempFileError(..) => {
@@ -998,6 +1003,47 @@ fn classify_special(value: &Bound<'_, PyAny>) -> PyResult<Option<CellValue<'stat
 // rust_xlsxwriter 0.75 exposes separate `write_x` (unformatted) and
 // `write_x_with_format` methods rather than an `Option<&Format>`
 // parameter, so we branch once here instead of at every call site.
+/// Adapts a Python file-like object (anything with `write(bytes)`) to
+/// `std::io::Write`, for streaming mode. The GIL is taken per call, so the
+/// zip writer can run with it released; a Python exception from `write()`
+/// becomes an `io::Error`, which surfaces as OSError.
+struct PyWriter {
+    target: Py<PyAny>,
+}
+
+impl std::io::Write for PyWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Python::with_gil(|py| {
+            let chunk = pyo3::types::PyBytes::new_bound(py, buf);
+            let written = self
+                .target
+                .call_method1(py, "write", (chunk,))
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            // Binary file objects return the byte count; some writers
+            // (and Python's io.RawIOBase subclasses) return None for "all".
+            if written.is_none(py) {
+                Ok(buf.len())
+            } else {
+                Ok(written
+                    .extract::<usize>(py)
+                    .unwrap_or(buf.len())
+                    .min(buf.len()))
+            }
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Python::with_gil(|py| {
+            if self.target.bind(py).hasattr("flush").unwrap_or(false) {
+                self.target
+                    .call_method0(py, "flush")
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Which non-finite kind a value is, as a bit for Worksheet::nonfinite.
 fn nonfinite_bit(n: f64) -> u8 {
     if n.is_nan() {
@@ -5098,23 +5144,60 @@ impl Workbook {
     // merge_range() calls are NOT restricted from being called out of
     // order by anything in this binding layer -- doing so on a
     // constant_memory worksheet is the caller's responsibility to avoid.
-    #[pyo3(signature = (name=None, constant_memory=false, low_memory=false))]
+    /// Begin a streaming save: workbook parts and every `streaming=True`
+    /// worksheet are written to `writer` (any object with `write(bytes)`,
+    /// such as an open binary file or an HTTP response) while the data is
+    /// being added. Call it before adding streaming worksheets, then
+    /// `save_to_writer_finish()`. use_zip_large_file() and add_vba_project()
+    /// must come first; close()/save_to_buffer() can't be used afterwards.
+    fn save_to_writer_start(&self, writer: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !writer.hasattr("write")? {
+            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                "save_to_writer_start() needs an object with a write(bytes) method",
+            ));
+        }
+        let sink = PyWriter {
+            target: writer.clone().unbind(),
+        };
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?
+            .save_to_writer_start(sink)
+            .map_err(xlsx_err_to_pyerr)
+    }
+
+    /// Finish a streaming save: writes the remaining worksheets and the
+    /// zip directory, then the writer holds a complete .xlsx.
+    fn save_to_writer_finish(&self, py: Python<'_>) -> PyResult<()> {
+        let mut wb = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| reentrant_workbook_err())?;
+        guard(|| {
+            let _ = py;
+            wb.save_to_writer_finish().map_err(xlsx_err_to_pyerr)
+        })
+    }
+
+    #[pyo3(signature = (name=None, constant_memory=false, low_memory=false, streaming=false))]
     fn add_worksheet(
         slf: Py<Self>,
         py: Python<'_>,
         name: Option<&str>,
         constant_memory: bool,
         low_memory: bool,
+        streaming: bool,
     ) -> PyResult<Py<Worksheet>> {
-        if constant_memory && low_memory {
+        if constant_memory && (low_memory || streaming) {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "constant_memory and low_memory are alternative modes; use only one",
+                "constant_memory is an alternative to low_memory and streaming; \
+                 low_memory + streaming together is the one allowed combination",
             ));
         }
         // Low-memory worksheets share constant memory's restrictions (rows
         // written in order, no later edits to flushed rows), so they get
         // the same row-order guard.
-        let streaming = constant_memory || low_memory;
+        let row_by_row = constant_memory || low_memory || streaming;
         let index = {
             let wb_ref = slf.borrow(py);
             let mut wb = wb_ref
@@ -5149,6 +5232,12 @@ impl Workbook {
                 // created here, so an unwritable temp dir is a clean error.
                 wb.add_worksheet_with_constant_memory()
                     .map_err(xlsx_err_to_pyerr)?
+            } else if streaming && low_memory {
+                wb.add_worksheet_with_low_memory_streaming()
+                    .map_err(xlsx_err_to_pyerr)?
+            } else if streaming {
+                wb.add_worksheet_with_streaming()
+                    .map_err(xlsx_err_to_pyerr)?
             } else if low_memory {
                 wb.add_worksheet_with_low_memory()
                     .map_err(xlsx_err_to_pyerr)?
@@ -5168,7 +5257,7 @@ impl Workbook {
             Worksheet {
                 workbook: slf.clone_ref(py),
                 index,
-                constant_memory: streaming,
+                constant_memory: row_by_row,
                 min_allowed_row: Cell::new(0),
                 nonfinite: Cell::new(0),
             },
@@ -10625,6 +10714,11 @@ fn _trigger_panic(message: &str) -> PyResult<()> {
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Route rust_xlsxwriter's own warnings (and anything else using the Rust
+    // `log` crate) to Python's logging, logger names like
+    // "rust_xlsxwriter.worksheet". Previously they went to stderr, where
+    // services and notebooks can't capture or test them.
+    let _ = pyo3_log::try_init();
     m.add_function(wrap_pyfunction!(_trigger_panic, m)?)?;
     m.add_class::<Workbook>()?;
     m.add_class::<Worksheet>()?;

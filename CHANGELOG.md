@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > Upgrading from 0.3.x? See [MIGRATION.md](MIGRATION.md) for every behaviour, signature and type change in one place.
 
+## [0.7.0]
+
+Moves to rust_xlsxwriter 0.107.0 and exposes what it adds.
+
+### Added
+- **Streaming mode.** `Workbook.save_to_writer_start(writer)`, `add_worksheet(streaming=True)` (optionally with `low_memory=True`) and `save_to_writer_finish()` send the workbook to any object with a `write(bytes)` method, such as an open file or an HTTP response, while rows are still being added, so a large report never sits in memory. Same row-by-row rules as `constant_memory`. A failing writer (for example a closed socket) raises `OSError`.
+- **Warnings go to Python's `logging`.** Anything `rust_xlsxwriter` used to print to stderr (for example a zoom outside 10-400) is now a WARNING record on a `rust_xlsxwriter.*` logger, so services and notebooks can capture, filter and test it.
+
+### Changed
+- `rust_xlsxwriter` 0.106 -> 0.107 (fixes include `embed_image()` in constant-memory worksheets, which used to panic, constant/low-memory write failures now reported as I/O errors instead of panics, and several chart and outline fixes). The existing test suite passes unchanged and the benchmark is unchanged.
+- A failing zip writer (`ZipError::Io`) is now an `OSError`, like other I/O errors, instead of a `ValueError`.
+
 ## [0.6.0]
 
 Found by a second audit: fuzzing every public method with adversarial arguments, a dependency-advisory check, and a review of the packaging and workflows.
