@@ -12,6 +12,20 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # pyo3 >= 0.23 requires every Python-visible class to be Send + Sync.
+      # Workbook/Worksheet hold RefCell/Cell state, so this is a redesign
+      # (CHANGELOG 0.6.0, "Known / deferred"), not a version bump. The two
+      # open pyo3 advisories are in functions this crate never calls
+      # (.cargo/audit.toml). Remove this entry when that work is done.
+      - dependency-name: pyo3
+        versions: [ ">= 0.23" ]
+      # arrow 59+ calls usize::is_multiple_of (stable only since Rust 1.90)
+      # while declaring a 1.88 minimum, so it does not compile on our
+      # rust-version of 1.89 (what failed in CI). Arrow 58 has no advisory.
+      # Remove this entry when rust-version is raised to >= 1.90.
+      - dependency-name: arrow
+        versions: [ ">= 59" ]
     groups:
       rust-minor-and-patch:
         update-types: [ minor, patch ]

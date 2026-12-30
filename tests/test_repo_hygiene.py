@@ -56,3 +56,13 @@ def test_ci_defaults_to_least_privilege_and_dependabot_is_configured():
     assert re.search(r"^permissions:\n  contents: read$", top, re.M), "CI.yml needs a top-level read-only permissions block"
     dep = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     assert "github-actions" in dep and "cargo" in dep
+
+
+def test_dependabot_holds_back_exactly_the_updates_known_not_to_work():
+    dep = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    assert "dependency-name: pyo3" in dep and "dependency-name: arrow" in dep
+    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    # the holds are only valid while we are on the versions they protect
+    assert re.search(r'^pyo3 = \{ version = "0\.22"', cargo, re.M)
+    assert re.search(r'^arrow = \{ version = "58\.', cargo, re.M)
+    assert re.search(r'^rust-version = "1\.89"', cargo, re.M)
