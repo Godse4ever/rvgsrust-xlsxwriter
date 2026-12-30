@@ -66,3 +66,13 @@ def test_dependabot_holds_back_exactly_the_updates_known_not_to_work():
     assert re.search(r'^pyo3 = \{ version = "0\.22"', cargo, re.M)
     assert re.search(r'^arrow = \{ version = "58\.', cargo, re.M)
     assert re.search(r'^rust-version = "1\.89"', cargo, re.M)
+
+
+def test_a_release_dry_run_runs_on_every_pr_with_the_publish_jobs_download_parameters():
+    ci = (ROOT / ".github" / "workflows" / "CI.yml").read_text(encoding="utf-8")
+    dry = ci[ci.index("  release-dry-run:"):ci.index("  publish:\n")]
+    publish = ci[ci.index("  publish:\n"):ci.index("  # PyPI and GitHub Releases are separate things")]
+    assert "startsWith(github.ref" not in dry               # not tag-only: that is the point
+    assert "twine check --strict" in dry
+    for param in ("pattern: wheels-*", "path: dist", "merge-multiple: true"):
+        assert param in dry and param in publish, param      # identical download parameters

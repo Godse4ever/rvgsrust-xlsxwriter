@@ -202,6 +202,41 @@ jobs:
   # workflow, so there is no secret to leak, rotate or accidentally paste
   # anywhere. Setup is one form on PyPI (see RELEASING.md) and no secret is
   # added to this repo.
+  # The publish job only runs on a tag, so anything wrong with how it gets
+  # the build artifacts (an action upgrade, a changed artifact name, a wheel
+  # whose README would not render on PyPI) used to surface only while
+  # releasing, when a PyPI version number can never be reused. This job runs
+  # on every pull request and push: it downloads the artifacts with exactly
+  # the publish job's parameters and validates them the way PyPI will.
+  release-dry-run:
+    needs: [build-wheels-linux, build-wheels-non-linux, build-sdist]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download all wheels and the sdist (same parameters as publish)
+      uses: actions/download-artifact@v4
+      with:
+        pattern: wheels-*
+        path: dist
+        merge-multiple: true
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Check what would be published
+      run: |
+        set -euo pipefail
+        ls -l dist
+        wheels=$(ls dist/*.whl | wc -l)
+        sdists=$(ls dist/*.tar.gz | wc -l)
+        echo "wheels=$wheels sdists=$sdists"
+        [ "$wheels" -ge 3 ] || { echo "::error::expected a wheel per platform (linux, macos, windows), found $wheels"; exit 1; }
+        [ "$sdists" -eq 1 ] || { echo "::error::expected exactly one sdist, found $sdists"; exit 1; }
+        pip install --quiet twine
+        twine check --strict dist/*
+
   publish:
     needs: [lint, test, msrv, build-wheels-linux, build-wheels-non-linux, build-sdist]
     runs-on: ubuntu-latest
