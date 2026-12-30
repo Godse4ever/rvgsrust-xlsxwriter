@@ -1,6 +1,6 @@
 # rvgsrust-xlsxwriter
 
-> Python library (Rust core: rust_xlsxwriter 0.106.0, via PyO3) for writing .xlsx files, with Polars / pandas / PyArrow DataFrame support. Write-only: it cannot read or edit existing workbooks.
+> Python library (Rust core: rust_xlsxwriter 0.107.0, via PyO3) for writing .xlsx files, with Polars / pandas / PyArrow DataFrame support. Write-only: it cannot read or edit existing workbooks.
 
 Import everything from `rvgsrust_xlsxwriter`. Version 0.5.0. Requires Python 3.9+ (tested 3.9 - 3.13).
 
@@ -12,7 +12,7 @@ Import everything from `rvgsrust_xlsxwriter`. Version 0.5.0. Requires Python 3.9
 - Images: path or `Image(path)` / `Image.from_bytes(b)`; Image has scaling, alt text, url.
 - Rows/columns are zero-based. Out-of-range values raise ValueError; bad enum strings raise ValueError listing the accepted values.
 - `constant_memory=True` / `low_memory=True` worksheets need rows written in order.
-- Save with `wb.close("file.xlsx")` or `wb.save_to_buffer()` (bytes).
+- Save with `wb.close("file.xlsx")` or `wb.save_to_buffer()` (bytes). To stream a big workbook to a file-like object while writing: `wb.save_to_writer_start(fileobj)`, `wb.add_worksheet(streaming=True)`, rows in order, then `wb.save_to_writer_finish()`.
 - Integers beyond 2**53 lose digits in Excel; the library warns. Convert long IDs to str.
 - NaN / pd.NA / NaT / null are empty cells everywhere; +/-inf is the Excel error #NUM!. ws.set_nan_value()/set_infinity_value()/set_neg_infinity_value() choose text instead and always win. datetime.time and timedelta are real Excel numbers.
 - DataFrame columns: ints, floats, decimal, strings, categorical (decoded), bool, date, time, timestamp, duration and null are supported. Binary/list/struct/map/interval/union raise TypeError before anything is written.
