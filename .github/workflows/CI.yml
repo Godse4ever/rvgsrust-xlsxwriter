@@ -30,7 +30,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
@@ -74,7 +74,7 @@ jobs:
           - { os: macos-latest,   python: '3.12' }
           - { os: windows-latest, python: '3.12' }
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Set up Python ${{ matrix.python }}
       uses: actions/setup-python@v7
@@ -117,7 +117,7 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Read declared MSRV from Cargo.toml
       id: msrv
       run: |
@@ -132,7 +132,7 @@ jobs:
   build-wheels-linux:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Build manylinux wheel
       uses: PyO3/maturin-action@v1
@@ -154,7 +154,7 @@ jobs:
         os: [windows-latest, macos-latest]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Set up Python
       uses: actions/setup-python@v7
@@ -179,7 +179,7 @@ jobs:
   build-sdist:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Build sdist
       uses: PyO3/maturin-action@v1
       with:
@@ -212,7 +212,7 @@ jobs:
     needs: [build-wheels-linux, build-wheels-non-linux, build-sdist]
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Download all wheels and the sdist (same parameters as publish)
       uses: actions/download-artifact@v8
@@ -246,7 +246,7 @@ jobs:
       # PyPI checks. Nothing else in the workflow needs it.
       id-token: write
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Download all wheels and the sdist
       uses: actions/download-artifact@v8
@@ -298,7 +298,7 @@ jobs:
     permissions:
       contents: write
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0          # the previous tag is needed for --since
 
