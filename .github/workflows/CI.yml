@@ -215,7 +215,7 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Download all wheels and the sdist (same parameters as publish)
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         pattern: wheels-*
         path: dist
@@ -249,7 +249,7 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Download all wheels and the sdist
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         pattern: wheels-*
         path: dist
@@ -303,7 +303,7 @@ jobs:
         fetch-depth: 0          # the previous tag is needed for --since
 
     - name: Download the wheels and the sdist
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         pattern: wheels-*
         path: dist
